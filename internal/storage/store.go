@@ -108,12 +108,13 @@ func loadOrCreateKey(dataDir, envKey string) ([]byte, error) {
 		sum := sha256.Sum256([]byte(envKey))
 		return sum[:], nil
 	}
-	keyPath := filepath.Join(dataDir, "secret.key")
-	raw, err := os.ReadFile(keyPath)
-	if err == nil && len(raw) >= 32 {
-		sum := sha256.Sum256(raw)
-		return sum[:], nil
+	for _, name := range []string{"sorter.key", "secret.key"} {
+		if raw, err := os.ReadFile(filepath.Join(dataDir, name)); err == nil && len(raw) >= 32 {
+			sum := sha256.Sum256(raw)
+			return sum[:], nil
+		}
 	}
+	keyPath := filepath.Join(dataDir, "sorter.key")
 	buf := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, buf); err != nil {
 		return nil, fmt.Errorf("generate secret key: %w", err)

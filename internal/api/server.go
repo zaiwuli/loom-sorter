@@ -97,6 +97,47 @@ func NewServer(cfg config.Config, store *storage.Store, webFS fs.FS) (*Server, e
 		}
 	}
 
+	if res, err := handoff.InheritFromLoom(cfg.LoomDataDir, cfg.MediaRoot, store, func(cookie string, forceCookie bool, cloudRootCID, loomMediaRoot string) error {
+		st := s.loadAppSettings()
+		changed := false
+		if cookie != "" && (forceCookie || st.P115CookieSealed == "") {
+			if sealed, err := store.Seal(cookie); err == nil {
+				st.P115CookieSealed = sealed
+				changed = true
+			}
+		}
+		if cloudRootCID != "" && cloudRootCID != "0" && (st.P115LibraryRootCID == "" || st.P115LibraryRootCID == "0") {
+			st.P115LibraryRootCID = cloudRootCID
+			changed = true
+		}
+		if loomMediaRoot != "" && st.LocalMediaRoot == cfg.MediaRoot {
+			if info, err := os.Stat(loomMediaRoot); err == nil && info.IsDir() {
+				st.LocalMediaRoot = loomMediaRoot
+				if st.LocalLibraryRoot == cfg.MediaRoot {
+					st.LocalLibraryRoot = loomMediaRoot
+				}
+				changed = true
+			}
+		}
+		if changed {
+			return store.SetJSON("app_settings", st)
+		}
+		return nil
+	}); err == nil {
+		if res.CookieSynced {
+			s.p115GW.ResetCooldown()
+			s.logEvent("info", "handoff", "已从 Loom 自动同步最新 115 Cookie")
+		} else if res.Inherited {
+			s.logEvent("info", "handoff", "已从 Loom 数据目录自动继承配置")
+		}
+	}
+
+	if s.cfg.LoomURL == "" {
+		if detected := handoff.DetectLoomURL(); detected != "" {
+			s.cfg.LoomURL = detected
+		}
+	}
+
 	s.reloadBackends()
 	s.handoff = handoff.NewConsumer(store, s.loadHandoffConfig)
 	s.exec = executor.New(store, bus, s.handoff)
@@ -504,12 +545,12 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 	// Never echo plaintext secrets (S-SEC-02)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"app": map[string]any{
-			"local_media_root":     st.LocalMediaRoot,
-			"local_library_root":   st.LocalLibraryRoot,
+			"local_media_root":      st.LocalMediaRoot,
+			"local_library_root":    st.LocalLibraryRoot,
 			"p115_library_root_cid": st.P115LibraryRootCID,
-			"trash_retention_days": st.TrashRetentionDays,
-			"ocr_url":              st.OCRURL,
-			"has_p115_cookie":      st.P115CookieSealed != "",
+			"trash_retention_days":  st.TrashRetentionDays,
+			"ocr_url":               st.OCRURL,
+			"has_p115_cookie":       st.P115CookieSealed != "",
 		},
 		"handoff": map[string]any{
 			"enabled":            hc.Enabled,

@@ -11,6 +11,7 @@ import (
 type Config struct {
 	ListenAddr         string
 	DataDir            string
+	LoomDataDir        string
 	MediaRoot          string
 	WorkDir            string
 	HandoffDir         string
@@ -24,13 +25,30 @@ type Config struct {
 	Version            string
 }
 
-// Load reads configuration from SORTER_* environment variables with safe defaults.
+// Load reads configuration from SORTER_* (with LOOM_* fallback) environment variables.
 func Load() Config {
-	dataDir := envOr("SORTER_DATA_DIR", "./data")
-	workDir := envOr("SORTER_WORK_DIR", "/work")
+	rawDataDir := strings.TrimSpace(os.Getenv("SORTER_DATA_DIR"))
+	baseDataDir := rawDataDir
+	if baseDataDir == "" {
+		baseDataDir = "/data"
+	}
+	baseDataDir = filepath.Clean(baseDataDir)
+
+	dataDir := resolveSorterDataDir(baseDataDir)
+	loomDataDir := resolveLoomDataDir(baseDataDir)
+
+	workDir := firstEnv("SORTER_WORK_DIR", "LOOM_WORK_DIR", "ZHIJI_WORK_DIR")
+	if workDir == "" {
+		workDir = "/work"
+	}
 	handoffDir := strings.TrimSpace(os.Getenv("SORTER_HANDOFF_DIR"))
 	if handoffDir == "" {
-		handoffDir = filepath.Join(workDir, ".loom-handoff")
+		handoffDir = resolveHandoffDir(workDir, loomDataDir, baseDataDir)
+	}
+
+	mediaRoot := firstEnv("SORTER_MEDIA_ROOT", "LOOM_MEDIA_ROOT", "ZHIJI_MEDIA_ROOT")
+	if mediaRoot == "" {
+		mediaRoot = "/media"
 	}
 
 	hourly := envInt("SORTER_P115_HOURLY_LIMIT", 200)
@@ -52,8 +70,9 @@ func Load() Config {
 	return Config{
 		ListenAddr:         envOr("SORTER_LISTEN", ":5657"),
 		DataDir:            dataDir,
-		MediaRoot:          envOr("SORTER_MEDIA_ROOT", "/media"),
-		WorkDir:            workDir,
+		LoomDataDir:        loomDataDir,
+		MediaRoot:          filepath.Clean(mediaRoot),
+		WorkDir:            filepath.Clean(workDir),
 		HandoffDir:         handoffDir,
 		LoomURL:            strings.TrimRight(strings.TrimSpace(os.Getenv("SORTER_LOOM_URL")), "/"),
 		LoomToken:          strings.TrimSpace(os.Getenv("SORTER_LOOM_TOKEN")),
@@ -64,6 +83,76 @@ func Load() Config {
 		TrashRetentionDays: retention,
 		Version:            envOr("SORTER_VERSION", "1.0.0"),
 	}
+}
+
+func resolveSorterDataDir(baseDataDir string) string {
+	baseName := filepath.Base(baseDataDir)
+	if baseName == "loom-sorter-data" || baseName == "loom-sorter" {
+		_ = os.MkdirAll(baseDataDir, 0o755)
+		return baseDataDir
+	}
+	// Backward compatibility: if sorter.db already exists directly in baseDataDir, keep using it.
+	if fileExists(filepath.Join(baseDataDir, "sorter.db")) {
+		return baseDataDir
+	}
+	// Auto-create clearly prefixed subdirs under shared /data: loom/ and loom-sorter-data/
+	sorterSub := filepath.Join(baseDataDir, "loom-sorter-data")
+	loomSub := filepath.Join(baseDataDir, "loom")
+	if err := os.MkdirAll(sorterSub, 0o755); err == nil {
+		_ = os.MkdirAll(loomSub, 0o755)
+		return sorterSub
+	}
+	return baseDataDir
+}
+
+func resolveLoomDataDir(baseDataDir string) string {
+	if explicit := strings.TrimSpace(os.Getenv("SORTER_LOOM_DATA_DIR")); explicit != "" {
+		return filepath.Clean(explicit)
+	}
+	candidates := []string{
+		filepath.Join(baseDataDir, "loom"),
+		baseDataDir,
+	}
+	for _, dir := range candidates {
+		if fileExists(filepath.Join(dir, "loom.db")) {
+			return dir
+		}
+	}
+	return filepath.Join(baseDataDir, "loom")
+}
+
+func resolveHandoffDir(workDir, loomDataDir, baseDataDir string) string {
+	candidates := []string{
+		filepath.Join(workDir, ".loom-handoff"),
+		filepath.Join(loomDataDir, "handoff"),
+		filepath.Join(baseDataDir, "handoff"),
+		filepath.Join(baseDataDir, "loom", "handoff"),
+	}
+	for _, dir := range candidates {
+		if dirExists(dir) {
+			return dir
+		}
+	}
+	return filepath.Join(loomDataDir, "handoff")
+}
+
+func fileExists(p string) bool {
+	info, err := os.Stat(p)
+	return err == nil && !info.IsDir()
+}
+
+func dirExists(p string) bool {
+	info, err := os.Stat(p)
+	return err == nil && info.IsDir()
+}
+
+func firstEnv(keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func envOr(key, fallback string) string {
