@@ -1,0 +1,42 @@
+services:
+  loom-sorter:
+    build: .
+    image: ghcr.io/zaiwuli/loom-sorter:latest
+    container_name: loom-sorter
+    restart: unless-stopped
+    ports:
+      - "5657:5657"
+    environment:
+      - TZ=Asia/Shanghai
+      - SORTER_LISTEN=:5657
+      - SORTER_DATA_DIR=/data
+      - SORTER_MEDIA_ROOT=/media
+      - SORTER_WORK_DIR=/work
+      - SORTER_HANDOFF_DIR=/work/.loom-handoff
+      # Optional: cross-host or circuit coordination with Loom v2
+      # - SORTER_LOOM_URL=http://loom:5656
+      # - SORTER_LOOM_TOKEN=
+      # Shared 115 budget split (Loom 400/2800 + Sorter 200/1200 <= 600/4000)
+      - SORTER_P115_HOURLY_LIMIT=200
+      - SORTER_P115_DAILY_LIMIT=1200
+      # Optional OCR sidecar: http://sorter-ocr:8080
+      - SORTER_OCR_URL=
+    volumes:
+      - ./data:/data
+      # Share the same /media volume as Loom (or mount your NAS media library directly)
+      - /path/to/media:/media
+      # Optional read-only mount of Loom's handoff directory for same-host consumption
+      - /path/to/loom-work/.loom-handoff:/work/.loom-handoff:ro
+
+  sorter-ocr:
+    build: ./services/ocr
+    image: ghcr.io/zaiwuli/loom-sorter-ocr:latest
+    container_name: sorter-ocr
+    profiles: ["ocr"]
+    restart: unless-stopped
+    environment:
+      - OCR_IDLE_UNLOAD_SEC=300
+    deploy:
+      resources:
+        limits:
+          memory: 1G

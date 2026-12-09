@@ -1,0 +1,285 @@
+package scanner
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"path"
+	"strings"
+	"time"
+
+	"github.com/zaiwuli/loom-sorter/internal/adapter"
+	"github.com/zaiwuli/loom-sorter/internal/analyzer"
+	"github.com/zaiwuli/loom-sorter/internal/events"
+	"github.com/zaiwuli/loom-sorter/internal/id"
+	"github.com/zaiwuli/loom-sorter/internal/rules"
+	"github.com/zaiwuli/loom-sorter/internal/storage"
+)
+
+// Scanner performs resumable, budget-controlled read-only directory traversal producing immutable Snapshots.
+type Scanner struct {
+	Store *storage.Store
+	Bus   *events.Bus
+}
+
+// StartOptions configures a new ScanJob.
+type StartOptions struct {
+	SourceID        string
+	RootRef         string
+	TimeBudgetSec   int
+	MaxDirs         int
+	MaxItems        int
+	ComputeLocalSHA bool
+	LockedDirRefs   map[string]bool
+}
+
+// RunScan starts a new ScanJob (or resumes an existing truncated job if resumeJobID != "") and returns both ScanJob and Snapshot.
+func (sc *Scanner) RunScan(ctx context.Context, be adapter.Backend, rs *rules.RuleSet, opts StartOptions, resumeJobID string) (storage.ScanJob, storage.Snapshot, error) {
+	now := id.NowUTC()
+	var job storage.ScanJob
+	var existingItems []storage.SnapshotItem
+	var existingDirs []storage.DirNode
+
+	if resumeJobID != "" {
+		found, ok, err := sc.Store.GetScanJob(resumeJobID)
+		if err != nil {
+			return job, storage.Snapshot{}, err
+		}
+		if !ok {
+			return job, storage.Snapshot{}, fmt.Errorf("SCAN_JOB_NOT_FOUND: %s", resumeJobID)
+		}
+		job = found
+		if job.SnapshotID != "" {
+			if prevSnap, ok, _ := sc.Store.GetSnapshot(job.SnapshotID, true); ok {
+				existingItems = prevSnap.Items
+				existingDirs = prevSnap.DirNodes
+			}
+		}
+		job.Status = "running"
+		job.Truncated = false
+		job.TruncateReason = ""
+		job.UpdatedAt = now
+	} else {
+		if opts.TimeBudgetSec <= 0 {
+			opts.TimeBudgetSec = 45
+		}
+		if opts.MaxDirs <= 0 {
+			opts.MaxDirs = 80
+		}
+		if opts.MaxItems <= 0 {
+			opts.MaxItems = 1500
+		}
+		job = storage.ScanJob{
+			ID:            id.NewULID(),
+			SourceID:      opts.SourceID,
+			Backend:       be.Kind(),
+			RootRef:       opts.RootRef,
+			Status:        "running",
+			TimeBudgetSec: opts.TimeBudgetSec,
+			MaxDirs:       opts.MaxDirs,
+			MaxItems:      opts.MaxItems,
+			Cursor: storage.ScanCursor{
+				Queue: []storage.ScanQueueEntry{{
+					Ref:     opts.RootRef,
+					RelPath: "",
+					Depth:   0,
+					Name:    path.Base(strings.ReplaceAll(opts.RootRef, "\\", "/")),
+				}},
+			},
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+	}
+
+	if err := sc.Store.SaveScanJob(job); err != nil {
+		return job, storage.Snapshot{}, err
+	}
+	sc.publish("scan.started", job)
+
+	deadline := time.Now().Add(time.Duration(job.TimeBudgetSec) * time.Second)
+	dirsThisPass := 0
+	items := existingItems
+	dirNodes := existingDirs
+	snapID := id.NewULID()
+
+	protectedNames := map[string]bool{}
+	if rs != nil {
+		for _, p := range rs.ProtectedDirs {
+			protectedNames[strings.ToLower(strings.TrimSpace(p))] = true
+		}
+	}
+
+	for len(job.Cursor.Queue) > 0 {
+		if err := ctx.Err(); err != nil {
+			job.Status = "failed"
+			job.ErrorMsg = err.Error()
+			job.UpdatedAt = id.NowUTC()
+			_ = sc.Store.SaveScanJob(job)
+			return job, storage.Snapshot{}, err
+		}
+		if time.Now().After(deadline) {
+			job.Truncated = true
+			job.TruncateReason = "TIME_BUDGET_REACHED"
+			break
+		}
+		if dirsThisPass >= job.MaxDirs {
+			job.Truncated = true
+			job.TruncateReason = "MAX_DIRS_REACHED"
+			break
+		}
+		if len(items) >= job.MaxItems {
+			job.Truncated = true
+			job.TruncateReason = "MAX_ITEMS_REACHED"
+			break
+		}
+
+		cur := job.Cursor.Queue[0]
+		job.Cursor.Queue = job.Cursor.Queue[1:]
+
+		var listRef storage.BackendRef
+		if be.Kind() == "local" {
+			listRef = storage.BackendRef{Path: cur.Ref}
+		} else {
+			listRef = storage.BackendRef{FID: strings.TrimPrefix(cur.Ref, "cid:")}
+		}
+
+		entries, err := be.ListDir(ctx, listRef)
+		job.Cursor.Requests++
+		dirsThisPass++
+		job.Cursor.DirsVisited++
+		if err != nil {
+			job.Status = "failed"
+			job.ErrorMsg = err.Error()
+			job.UpdatedAt = id.NowUTC()
+			_ = sc.Store.SaveScanJob(job)
+			sc.publish("scan.failed", job)
+			return job, storage.Snapshot{}, err
+		}
+
+		includeHidden := rs != nil && rs.Defaults.IncludeHidden
+		for _, e := range entries {
+			if len(items) >= job.MaxItems {
+				job.Truncated = true
+				job.TruncateReason = "MAX_ITEMS_REACHED"
+				break
+			}
+			rel := e.Name
+			if cur.RelPath != "" {
+				rel = cur.RelPath + "/" + e.Name
+			}
+			itemID := id.NewULID()
+			_, ext := rules.SafeFileExt(e.Name, e.Kind == "dir")
+			mt := ""
+			if e.Kind == "dir" {
+				mt = "dir"
+			} else if rs != nil {
+				mt = rs.MediaTypeForExt(ext)
+			}
+			sha := strings.ToUpper(e.SHA1)
+			if sha == "" && e.Kind == "file" && be.Kind() == "local" && opts.ComputeLocalSHA && e.Size > 0 && e.Size <= 256*1024*1024 {
+				if sum, err := be.ComputeSHA1(ctx, e.BackendRef); err == nil {
+					sha = sum
+				}
+			}
+
+			flags := storage.ItemFlags{
+				Hidden:    strings.HasPrefix(e.Name, "."),
+				System:    analyzer.IsHardExcluded(e.Name, true),
+				Temp:      e.Kind == "file" && analyzer.IsInProgressDownload(e.Name),
+				Protected: e.Kind == "dir" && protectedNames[strings.ToLower(e.Name)],
+				Locked:    opts.LockedDirRefs[e.BackendRef.FID] || opts.LockedDirRefs[e.BackendRef.Path],
+			}
+			si := storage.SnapshotItem{
+				SnapshotID:   snapID,
+				ItemID:       itemID,
+				StableKey:    e.StableKey,
+				BackendRef:   e.BackendRef,
+				ParentItemID: cur.ParentItemID,
+				Name:         e.Name,
+				RelPath:      rel,
+				Kind:         e.Kind,
+				Size:         e.Size,
+				Mtime:        e.Mtime,
+				SHA1:         sha,
+				Ext:          strings.ToLower(ext),
+				MediaType:    mt,
+				Depth:        cur.Depth + 1,
+				Flags:        flags,
+			}
+			items = append(items, si)
+			job.Cursor.Scanned = len(items)
+
+			if e.Kind == "dir" && !analyzer.IsHardExcluded(e.Name, includeHidden) && !flags.Locked {
+				nextRef := e.BackendRef.Path
+				if be.Kind() == "p115" {
+					nextRef = e.BackendRef.FID
+				}
+				dirNodes = append(dirNodes, storage.DirNode{
+					ItemID:       itemID,
+					ParentItemID: cur.ParentItemID,
+					Ref:          nextRef,
+					Name:         e.Name,
+					RelPath:      rel,
+					Depth:        cur.Depth + 1,
+					Protected:    flags.Protected,
+					Locked:       flags.Locked,
+				})
+				maxDepth := 6
+				if rs != nil && rs.Defaults.MaxDepth > 0 {
+					maxDepth = rs.Defaults.MaxDepth
+				}
+				if cur.Depth+1 <= maxDepth+2 {
+					job.Cursor.Queue = append(job.Cursor.Queue, storage.ScanQueueEntry{
+						Ref:          nextRef,
+						RelPath:      rel,
+						ParentItemID: itemID,
+						Depth:        cur.Depth + 1,
+						Name:         e.Name,
+					})
+				}
+			}
+		}
+	}
+
+	// Stamp new snapshotID on all items (including resumed ones)
+	for i := range items {
+		items[i].SnapshotID = snapID
+	}
+
+	complete := !job.Truncated && len(job.Cursor.Queue) == 0
+	hashPayload, _ := json.Marshal(items)
+	snap := storage.Snapshot{
+		ID:          snapID,
+		ScanJobID:   job.ID,
+		Backend:     be.Kind(),
+		RootRef:     job.RootRef,
+		ItemCount:   len(items),
+		Complete:    complete,
+		ContentHash: id.SHA256Hex(hashPayload),
+		DirNodes:    dirNodes,
+		Items:       items,
+		CreatedAt:   id.NowUTC(),
+	}
+	if err := sc.Store.SaveSnapshot(snap); err != nil {
+		return job, snap, err
+	}
+
+	if complete {
+		job.Status = "completed"
+	} else {
+		job.Status = "truncated"
+	}
+	job.SnapshotID = snap.ID
+	job.UpdatedAt = id.NowUTC()
+	if err := sc.Store.SaveScanJob(job); err != nil {
+		return job, snap, err
+	}
+	sc.publish("scan.finished", map[string]any{"job": job, "snapshot_id": snap.ID, "item_count": snap.ItemCount})
+	return job, snap, nil
+}
+
+func (sc *Scanner) publish(ev string, payload any) {
+	if sc.Bus != nil {
+		sc.Bus.Publish(ev, payload)
+	}
+}

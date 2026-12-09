@@ -1,0 +1,11 @@
+data/
+*.db
+*.db-wal
+*.db-shm
+*.key
+web/node_modules/
+web/dist/*
+!web/dist/index.html
+__pycache__/
+*.pyc
+.DS_Store

@@ -1,0 +1,312 @@
+package handoff
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/zaiwuli/loom-sorter/internal/storage"
+)
+
+const ExpectedSchemaMajor = "loom.handoff/v1"
+
+// Manifest mirrors Loom's loom.handoff/v1 contract (§4.4.3).
+type Manifest struct {
+	Schema         string          `json:"schema"`
+	ManifestID     string          `json:"manifest_id"`
+	Supersedes     *string         `json:"supersedes"`
+	CreatedAt      string          `json:"created_at"`
+	LoomVersion    string          `json:"loom_version"`
+	TaskID         string          `json:"task_id"`
+	Trigger        string          `json:"trigger"`
+	Backend        string          `json:"backend"` // local | p115
+	Source         ManifestSource  `json:"source"`
+	Output         ManifestOutput  `json:"output"`
+	Summary        ManifestSummary `json:"summary"`
+	OriginalAction string          `json:"original_action"`
+	Status         string          `json:"status"`
+}
+
+type ManifestSource struct {
+	Name       string `json:"name"`
+	Volumes    int    `json:"volumes"`
+	TotalBytes int64  `json:"total_bytes"`
+	Route      string `json:"route"`
+}
+
+type ManifestOutput struct {
+	Ref         string  `json:"ref"`
+	CID         *string `json:"cid"`
+	DateDir     string  `json:"date_dir,omitempty"`
+	RootDirName string  `json:"root_dir_name,omitempty"`
+	Encoding    string  `json:"encoding,omitempty"`
+}
+
+type ManifestSummary struct {
+	FileCount      int   `json:"file_count"`
+	DirCount       int   `json:"dir_count"`
+	TotalBytes     int64 `json:"total_bytes"`
+	NestedArchives int   `json:"nested_archives"`
+}
+
+// LoomStatus mirrors GET /api/v1/handoff/status (§4.4.4).
+type LoomStatus struct {
+	P115 struct {
+		Circuit           string   `json:"circuit"`
+		ReopenAt          *string  `json:"reopen_at"`
+		ActiveOfflineCIDs []string `json:"active_offline_cids"`
+		Budget            struct {
+			HourUsed  int `json:"hour_used"`
+			HourLimit int `json:"hour_limit"`
+			DayUsed   int `json:"day_used"`
+			DayLimit  int `json:"day_limit"`
+		} `json:"budget"`
+	} `json:"p115"`
+	Extract struct {
+		Active int `json:"active"`
+		Queued int `json:"queued"`
+	} `json:"extract"`
+}
+
+// Config configures how Sorter connects to Loom's Handoff channel.
+type Config struct {
+	Enabled       bool   `json:"enabled"`
+	HandoffDir    string `json:"handoff_dir"`
+	LoomURL       string `json:"loom_url"`
+	LoomTokenEnc  string `json:"loom_token_sealed,omitempty"`
+	WebhookSecEnc string `json:"webhook_secret_sealed,omitempty"`
+	MediaRoot     string `json:"media_root"`
+	WorkDir       string `json:"work_dir"`
+	PollMinutes   int    `json:"poll_minutes"` // default 10 (H-07)
+}
+
+// Consumer reads Loom Handoff v1 manifests and risk status.
+type Consumer struct {
+	Store      *storage.Store
+	HTTPClient *http.Client
+	GetConfig  func() Config
+}
+
+func NewConsumer(store *storage.Store, getCfg func() Config) *Consumer {
+	return &Consumer{
+		Store:      store,
+		HTTPClient: &http.Client{Timeout: 10 * time.Second},
+		GetConfig:  getCfg,
+	}
+}
+
+// ValidateManifest enforces H-04: reject unknown schema major version, require status=ready and valid manifest_id.
+func ValidateManifest(m Manifest) error {
+	if m.Schema != ExpectedSchemaMajor {
+		return fmt.Errorf("UNSUPPORTED_HANDOFF_SCHEMA: %q (expected %s)", m.Schema, ExpectedSchemaMajor)
+	}
+	if strings.TrimSpace(m.ManifestID) == "" {
+		return errors.New("MISSING_MANIFEST_ID")
+	}
+	if m.Status != "ready" {
+		return fmt.Errorf("INVALID_MANIFEST_STATUS: %q", m.Status)
+	}
+	if m.Backend != "local" && m.Backend != "p115" {
+		return fmt.Errorf("INVALID_MANIFEST_BACKEND: %q", m.Backend)
+	}
+	return nil
+}
+
+// ResolveLocalRef expands Loom's root-aliased ref (e.g. "media:/解压输出/a") into an actual local path without leaking host paths.
+func ResolveLocalRef(ref, mediaRoot, workDir string) (string, error) {
+	ref = strings.TrimSpace(ref)
+	if strings.HasPrefix(ref, "media:/") || ref == "media:" {
+		rel := strings.TrimPrefix(ref, "media:")
+		rel = strings.TrimPrefix(rel, "/")
+		if strings.Contains(rel, "..") {
+			return "", errors.New("INVALID_HANDOFF_REF")
+		}
+		return filepath.Join(mediaRoot, filepath.FromSlash(rel)), nil
+	}
+	if strings.HasPrefix(ref, "work:/") {
+		return "", errors.New("FORBIDDEN_WORK_DIR_REF")
+	}
+	return "", fmt.Errorf("UNSUPPORTED_LOCAL_REF: %s", ref)
+}
+
+// VerifyLocalSummary enforces H-02: checks that output path exists and matches summary file_count & total_bytes.
+func VerifyLocalSummary(localPath string, sum ManifestSummary) (bool, string) {
+	info, err := os.Stat(localPath)
+	if err != nil {
+		return false, "output path missing: " + err.Error()
+	}
+	if !info.IsDir() {
+		if sum.FileCount == 1 && info.Size() == sum.TotalBytes {
+			return true, ""
+		}
+		return false, fmt.Sprintf("single file mismatch: size=%d want=%d", info.Size(), sum.TotalBytes)
+	}
+	files := 0
+	var bytes int64
+	_ = filepath.WalkDir(localPath, func(_ string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if fi, err := d.Info(); err == nil {
+			files++
+			bytes += fi.Size()
+		}
+		return nil
+	})
+	if sum.FileCount > 0 && files != sum.FileCount {
+		return false, fmt.Sprintf("file_count mismatch: got=%d want=%d", files, sum.FileCount)
+	}
+	if sum.TotalBytes > 0 && bytes != sum.TotalBytes {
+		return false, fmt.Sprintf("total_bytes mismatch: got=%d want=%d", bytes, sum.TotalBytes)
+	}
+	return true, ""
+}
+
+// PollPendingManifests discovers unconsumed manifests from either local HandoffDir or Loom HTTP Handoff API.
+func (c *Consumer) PollPendingManifests(ctx context.Context) ([]Manifest, error) {
+	cfg := c.GetConfig()
+	var discovered []Manifest
+
+	// 1. Local shared HandoffDir (same-host deployment)
+	if strings.TrimSpace(cfg.HandoffDir) != "" {
+		entries, err := os.ReadDir(cfg.HandoffDir)
+		if err == nil {
+			names := make([]string, 0, len(entries))
+			for _, e := range entries {
+				if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
+					names = append(names, e.Name())
+				}
+			}
+			sort.Strings(names)
+			for _, name := range names {
+				raw, err := os.ReadFile(filepath.Join(cfg.HandoffDir, name))
+				if err != nil {
+					continue
+				}
+				var m Manifest
+				if err := json.Unmarshal(raw, &m); err != nil {
+					continue
+				}
+				discovered = append(discovered, m)
+			}
+		}
+	}
+
+	// 2. Remote Loom Handoff API (cross-host or supplemental reconciliation)
+	if strings.TrimSpace(cfg.LoomURL) != "" {
+		apiItems, err := c.fetchManifestsAPI(ctx, cfg)
+		if err == nil {
+			discovered = append(discovered, apiItems...)
+		}
+	}
+
+	// Deduplicate by manifest_id and skip already consumed (H-02 idempotent cursor)
+	seen := map[string]bool{}
+	var pending []Manifest
+	for _, m := range discovered {
+		if m.ManifestID == "" || seen[m.ManifestID] {
+			continue
+		}
+		seen[m.ManifestID] = true
+		consumed, _ := c.Store.IsHandoffConsumed(m.ManifestID)
+		if !consumed {
+			pending = append(pending, m)
+		}
+	}
+	sort.Slice(pending, func(i, j int) bool { return pending[i].ManifestID < pending[j].ManifestID })
+	return pending, nil
+}
+
+func (c *Consumer) fetchManifestsAPI(ctx context.Context, cfg Config) ([]Manifest, error) {
+	u := strings.TrimRight(cfg.LoomURL, "/") + "/api/v1/handoff/manifests?limit=100"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	if tok, err := c.Store.Unseal(cfg.LoomTokenEnc); err == nil && tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("loom handoff api status %d", resp.StatusCode)
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	var payload struct {
+		Items []Manifest `json:"items"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, err
+	}
+	return payload.Items, nil
+}
+
+// FetchLoomStatus queries GET /api/v1/handoff/status for H-05 coordination.
+func (c *Consumer) FetchLoomStatus(ctx context.Context) (*LoomStatus, error) {
+	cfg := c.GetConfig()
+	if strings.TrimSpace(cfg.LoomURL) == "" {
+		return nil, nil
+	}
+	u := strings.TrimRight(cfg.LoomURL, "/") + "/api/v1/handoff/status"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	if tok, err := c.Store.Unseal(cfg.LoomTokenEnc); err == nil && tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("loom status http %d", resp.StatusCode)
+	}
+	var st LoomStatus
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&st); err != nil {
+		return nil, err
+	}
+	return &st, nil
+}
+
+// IsLoomCircuitOpen implements executor.LoomCircuitChecker (H-05).
+func (c *Consumer) IsLoomCircuitOpen(ctx context.Context) (bool, string) {
+	st, err := c.FetchLoomStatus(ctx)
+	if err != nil || st == nil {
+		return false, ""
+	}
+	if st.P115.Circuit == "open" {
+		reopen := ""
+		if st.P115.ReopenAt != nil {
+			reopen = *st.P115.ReopenAt
+		}
+		return true, reopen
+	}
+	return false, ""
+}
+
+// VerifyWebhookSecret enforces H-06 constant-time X-Webhook-Secret verification.
+func (c *Consumer) VerifyWebhookSecret(provided string) bool {
+	cfg := c.GetConfig()
+	if cfg.WebhookSecEnc == "" {
+		return false
+	}
+	expected, err := c.Store.Unseal(cfg.WebhookSecEnc)
+	if err != nil || expected == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(expected), []byte(provided)) == 1
+}

@@ -1,0 +1,797 @@
+package api
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"io/fs"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/zaiwuli/loom-sorter/internal/adapter"
+	"github.com/zaiwuli/loom-sorter/internal/config"
+	"github.com/zaiwuli/loom-sorter/internal/events"
+	"github.com/zaiwuli/loom-sorter/internal/executor"
+	"github.com/zaiwuli/loom-sorter/internal/external"
+	"github.com/zaiwuli/loom-sorter/internal/handoff"
+	"github.com/zaiwuli/loom-sorter/internal/id"
+	"github.com/zaiwuli/loom-sorter/internal/ocr"
+	"github.com/zaiwuli/loom-sorter/internal/p115"
+	"github.com/zaiwuli/loom-sorter/internal/rules"
+	"github.com/zaiwuli/loom-sorter/internal/scanner"
+	"github.com/zaiwuli/loom-sorter/internal/storage"
+)
+
+// AppSettings holds general non-secret backend & root settings stored in kv_settings.
+type AppSettings struct {
+	LocalMediaRoot     string `json:"local_media_root"`
+	LocalLibraryRoot   string `json:"local_library_root"`
+	P115LibraryRootCID string `json:"p115_library_root_cid"`
+	TrashRetentionDays int    `json:"trash_retention_days"`
+	OCRURL             string `json:"ocr_url"`
+	P115CookieSealed   string `json:"p115_cookie_sealed,omitempty"`
+}
+
+// Server wires together all loom-sorter subsystems behind a single HTTP mux.
+type Server struct {
+	cfg      config.Config
+	store    *storage.Store
+	bus      *events.Bus
+	scanner  *scanner.Scanner
+	exec     *executor.Executor
+	handoff  *handoff.Consumer
+	webFS    fs.FS
+
+	mu        sync.RWMutex
+	localBE   *adapter.LocalBackend
+	p115Gov   *p115.Governor
+	p115GW    *p115.Gateway
+	p115Cli   *p115.Client
+	p115BE    *adapter.Cloud115Backend
+	ocrClient *ocr.Client
+
+	stopCh chan struct{}
+}
+
+// NewServer initializes all stores, backends, default ruleset, crash recovery, and background reconcilers.
+func NewServer(cfg config.Config, store *storage.Store, webFS fs.FS) (*Server, error) {
+	bus := events.NewBus()
+	s := &Server{
+		cfg:     cfg,
+		store:   store,
+		bus:     bus,
+		scanner: &scanner.Scanner{Store: store, Bus: bus},
+		webFS:   webFS,
+		stopCh:  make(chan struct{}),
+	}
+
+	// Ensure default RuleSet v1 exists.
+	if _, ok, err := store.LatestRuleSet(); err != nil {
+		return nil, err
+	} else if !ok {
+		if _, err := store.CreateRuleSetVersion(0, "system", "内置默认规则集 (sorter.rules/v1)", rules.DefaultRuleSetYAML()); err != nil {
+			return nil, err
+		}
+	}
+
+	// Initialize 115 governor with Sorter's split budget (default 200/h, 1200/day per H-05)
+	s.p115Gov = p115.NewGovernorWithLimits(cfg.P115HourlyLimit, cfg.P115DailyLimit)
+	s.p115GW = p115.NewGateway(0)
+	s.p115Gov.SetOnCircuit(func(until time.Time, code string) {
+		_ = store.SetJSON("p115_circuit_state", map[string]any{"until": until.UTC().Format(time.RFC3339), "code": code})
+		bus.Publish("p115.circuit", map[string]any{"circuit": "open", "code": code, "reopen_at": until.UTC().Format(time.RFC3339)})
+	})
+	var circ struct {
+		Until string `json:"until"`
+		Code  string `json:"code"`
+	}
+	if ok, _ := store.GetJSON("p115_circuit_state", &circ); ok && circ.Until != "" {
+		if t, err := time.Parse(time.RFC3339, circ.Until); err == nil {
+			s.p115Gov.RestoreCircuit(t, circ.Code)
+		}
+	}
+
+	s.reloadBackends()
+	s.handoff = handoff.NewConsumer(store, s.loadHandoffConfig)
+	s.exec = executor.New(store, bus, s.handoff)
+
+	// S-SAF-14: Crash recovery for any interrupted runs on startup
+	backends := map[string]adapter.Backend{"local": s.localBE}
+	if s.p115BE != nil {
+		backends["p115"] = s.p115BE
+	}
+	if n, err := s.exec.RecoverInterruptedRuns(context.Background(), backends); err == nil && n > 0 {
+		s.logEvent("warn", "recovery", "启动检测到未完成运行，已执行崩溃恢复")
+	}
+
+	go s.handoffReconcileLoop()
+	return s, nil
+}
+
+// Close gracefully stops background loops.
+func (s *Server) Close() {
+	select {
+	case <-s.stopCh:
+	default:
+		close(s.stopCh)
+	}
+}
+
+func (s *Server) loadAppSettings() AppSettings {
+	st := AppSettings{
+		LocalMediaRoot:     s.cfg.MediaRoot,
+		LocalLibraryRoot:   s.cfg.MediaRoot,
+		P115LibraryRootCID: "0",
+		TrashRetentionDays: s.cfg.TrashRetentionDays,
+		OCRURL:             s.cfg.OCRURL,
+	}
+	_, _ = s.store.GetJSON("app_settings", &st)
+	if st.LocalMediaRoot == "" {
+		st.LocalMediaRoot = s.cfg.MediaRoot
+	}
+	if st.LocalLibraryRoot == "" {
+		st.LocalLibraryRoot = st.LocalMediaRoot
+	}
+	if st.P115LibraryRootCID == "" {
+		st.P115LibraryRootCID = "0"
+	}
+	if st.TrashRetentionDays < 7 || st.TrashRetentionDays > 90 {
+		st.TrashRetentionDays = 30
+	}
+	return st
+}
+
+func (s *Server) loadHandoffConfig() handoff.Config {
+	hc := handoff.Config{
+		Enabled:     true,
+		HandoffDir:  s.cfg.HandoffDir,
+		LoomURL:     s.cfg.LoomURL,
+		MediaRoot:   s.cfg.MediaRoot,
+		WorkDir:     s.cfg.WorkDir,
+		PollMinutes: 10,
+	}
+	_, _ = s.store.GetJSON("handoff_config", &hc)
+	if hc.PollMinutes <= 0 {
+		hc.PollMinutes = 10
+	}
+	if hc.MediaRoot == "" {
+		hc.MediaRoot = s.cfg.MediaRoot
+	}
+	if hc.LoomTokenEnc == "" && s.cfg.LoomToken != "" {
+		if sealed, err := s.store.Seal(s.cfg.LoomToken); err == nil {
+			hc.LoomTokenEnc = sealed
+		}
+	}
+	return hc
+}
+
+func (s *Server) loadGitConfig() external.GitConfig {
+	gc := external.GitConfig{Branch: "main", TreesDir: "trees", PlansDir: "plans"}
+	_, _ = s.store.GetJSON("git_config", &gc)
+	return gc
+}
+
+func (s *Server) reloadBackends() {
+	st := s.loadAppSettings()
+	allowed := []string{st.LocalMediaRoot}
+	if st.LocalLibraryRoot != "" && st.LocalLibraryRoot != st.LocalMediaRoot {
+		allowed = append(allowed, st.LocalLibraryRoot)
+	}
+	localBE := adapter.NewLocalBackend(allowed, s.store.DataDir())
+
+	var cli *p115.Client
+	var p115BE *adapter.Cloud115Backend
+	if st.P115CookieSealed != "" {
+		if cookie, err := s.store.Unseal(st.P115CookieSealed); err == nil && cookie != "" {
+			if c, err := p115.NewClient(cookie, s.p115Gov); err == nil {
+				cli = c
+				p115BE = adapter.NewCloud115Backend(c, s.p115GW)
+			}
+		}
+	}
+
+	s.mu.Lock()
+	s.localBE = localBE
+	s.p115Cli = cli
+	s.p115BE = p115BE
+	s.ocrClient = ocr.NewClient(st.OCRURL)
+	s.mu.Unlock()
+}
+
+func (s *Server) backendFor(kind string) (adapter.Backend, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	switch kind {
+	case "local":
+		return s.localBE, nil
+	case "p115":
+		if s.p115BE == nil {
+			return nil, httpError("P115_NOT_CONNECTED")
+		}
+		return s.p115BE, nil
+	default:
+		return nil, httpError("UNSUPPORTED_BACKEND")
+	}
+}
+
+func (s *Server) currentRuleSet() (*rules.RuleSet, storage.RuleSetRecord, error) {
+	rec, ok, err := s.store.LatestRuleSet()
+	if err != nil || !ok {
+		return nil, rec, httpError("RULESET_NOT_FOUND")
+	}
+	rs, err := rules.ParseYAML(rec.BodyYAML)
+	if err != nil {
+		return nil, rec, err
+	}
+	rs.Version = rec.Version
+	return rs, rec, nil
+}
+
+// Handler builds the complete HTTP router with auth middleware and panic recovery.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	// Core & Telemetry
+	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	mux.HandleFunc("GET /api/v1/overview", s.handleOverview)
+	mux.HandleFunc("GET /api/v1/events", s.handleSSE)
+	mux.HandleFunc("GET /api/v1/logs", s.handleLogs)
+	mux.HandleFunc("DELETE /api/v1/logs", s.handleClearLogs)
+
+	// Sources, Scans, Snapshots, Handoff, Legacy Migration
+	mux.HandleFunc("GET /api/v1/sources", s.handleListSources)
+	mux.HandleFunc("POST /api/v1/sources", s.handleSaveSource)
+	mux.HandleFunc("DELETE /api/v1/sources/{id}", s.handleDeleteSource)
+	mux.HandleFunc("GET /api/v1/scans", s.handleListScans)
+	mux.HandleFunc("POST /api/v1/scans", s.handleStartOrResumeScan)
+	mux.HandleFunc("GET /api/v1/snapshots", s.handleListSnapshots)
+	mux.HandleFunc("GET /api/v1/snapshots/{id}", s.handleGetSnapshot)
+	mux.HandleFunc("GET /api/v1/handoff/inbox", s.handleHandoffInbox)
+	mux.HandleFunc("POST /api/v1/handoff/poll", s.handleHandoffPoll)
+	mux.HandleFunc("POST /api/v1/handoff/webhook", s.handleHandoffWebhook)
+	mux.HandleFunc("GET /api/v1/handoff/loom-status", s.handleLoomStatus)
+	mux.HandleFunc("POST /api/v1/migration/import", s.handleLegacyImport)
+
+	// Rules & RulePatch
+	mux.HandleFunc("GET /api/v1/rules", s.handleGetRules)
+	mux.HandleFunc("PUT /api/v1/rules", s.handleSaveRules)
+	mux.HandleFunc("GET /api/v1/rules/versions", s.handleListRuleVersions)
+	mux.HandleFunc("GET /api/v1/rules/diff", s.handleDiffRules)
+	mux.HandleFunc("POST /api/v1/rules/restore", s.handleRestoreRuleVersion)
+	mux.HandleFunc("POST /api/v1/rules/test", s.handleTestRules)
+	mux.HandleFunc("POST /api/v1/rules/impact", s.handleRuleImpact)
+	mux.HandleFunc("GET /api/v1/rule-patches", s.handleListRulePatches)
+	mux.HandleFunc("POST /api/v1/rule-patches", s.handleCreateRulePatch)
+	mux.HandleFunc("POST /api/v1/rule-patches/{id}/apply", s.handleApplyRulePatch)
+
+	// Plans & Overrides & Approval
+	mux.HandleFunc("POST /api/v1/plans/preview", s.handlePreviewPlan)
+	mux.HandleFunc("POST /api/v1/plans/fold-date-dirs", s.handleFoldDateDirsPlan)
+	mux.HandleFunc("GET /api/v1/plans", s.handleListPlans)
+	mux.HandleFunc("GET /api/v1/plans/{id}", s.handleGetPlan)
+	mux.HandleFunc("POST /api/v1/plans/{id}/override", s.handleOverridePlan)
+	mux.HandleFunc("POST /api/v1/plans/{id}/approve", s.handleApprovePlan)
+	mux.HandleFunc("POST /api/v1/plans/{id}/discard", s.handleDiscardPlan)
+
+	// Runs, Journal, Rollback, Trash & Purge
+	mux.HandleFunc("POST /api/v1/plans/{id}/execute", s.handleExecutePlan)
+	mux.HandleFunc("GET /api/v1/runs", s.handleListRuns)
+	mux.HandleFunc("GET /api/v1/runs/{id}", s.handleGetRun)
+	mux.HandleFunc("GET /api/v1/runs/{id}/journal", s.handleGetRunJournal)
+	mux.HandleFunc("POST /api/v1/runs/{id}/pause", s.handlePauseRun)
+	mux.HandleFunc("POST /api/v1/runs/{id}/resume", s.handleResumeRun)
+	mux.HandleFunc("POST /api/v1/runs/{id}/abort", s.handleAbortRun)
+	mux.HandleFunc("POST /api/v1/runs/{id}/rollback", s.handleBuildRollbackPlan)
+	mux.HandleFunc("GET /api/v1/trash", s.handleListTrash)
+	mux.HandleFunc("POST /api/v1/trash/purge-plan", s.handleBuildPurgePlan)
+
+	// External AI / Git / Text-Tree
+	mux.HandleFunc("POST /api/v1/external/export-snapshot", s.handleExportSnapshot)
+	mux.HandleFunc("POST /api/v1/external/import-tree", s.handleImportTextTree)
+	mux.HandleFunc("POST /api/v1/external/import-proposal", s.handleImportProposal)
+	mux.HandleFunc("POST /api/v1/external/decode-loom1", s.handleDecodeLOOM1)
+	mux.HandleFunc("POST /api/v1/external/git/push-tree", s.handleGitPushTree)
+	mux.HandleFunc("GET /api/v1/external/git/plans", s.handleGitListPlans)
+	mux.HandleFunc("POST /api/v1/external/git/pull-plan", s.handleGitPullPlan)
+
+	// Settings, Tokens, LibraryIndex
+	mux.HandleFunc("GET /api/v1/settings", s.handleGetSettings)
+	mux.HandleFunc("PUT /api/v1/settings", s.handleSaveSettings)
+	mux.HandleFunc("GET /api/v1/tokens", s.handleListTokens)
+	mux.HandleFunc("POST /api/v1/tokens", s.handleCreateToken)
+	mux.HandleFunc("DELETE /api/v1/tokens/{id}", s.handleDeleteToken)
+	mux.HandleFunc("POST /api/v1/library-index/sync", s.handleSyncLibraryIndex)
+
+	// Embedded SPA static files
+	mux.Handle("/", s.spaHandler())
+
+	return s.recoverMiddleware(s.authMiddleware(mux))
+}
+
+func (s *Server) recoverMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				s.logEvent("error", "http", "internal panic recovered")
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "INTERNAL", "message": "服务内部错误，请查看运行日志"})
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) authMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/api/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if r.URL.Path == "/api/v1/health" || r.URL.Path == "/api/v1/handoff/webhook" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if !s.store.HasAnyAPIToken() {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if isSameOriginBrowser(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		auth := strings.TrimSpace(r.Header.Get("Authorization"))
+		if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+			tok := strings.TrimSpace(auth[7:])
+			if s.store.ValidateAPIToken(tok) {
+				next.ServeHTTP(w, r)
+				return
+			}
+		}
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "UNAUTHORIZED", "message": "需要有效的 Bearer API 令牌"})
+	})
+}
+
+func isSameOriginBrowser(r *http.Request) bool {
+	if r.Header.Get("Sec-Fetch-Site") == "same-origin" {
+		return true
+	}
+	if orig := r.Header.Get("Origin"); orig != "" {
+		if u, err := url.Parse(orig); err == nil && strings.EqualFold(u.Host, r.Host) {
+			return true
+		}
+	}
+	if ref := r.Header.Get("Referer"); ref != "" {
+		if u, err := url.Parse(ref); err == nil && strings.EqualFold(u.Host, r.Host) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) spaHandler() http.Handler {
+	if s.webFS == nil {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("loom-sorter API running"))
+		})
+	}
+	fileServer := http.FileServer(http.FS(s.webFS))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := strings.TrimPrefix(r.URL.Path, "/")
+		if p == "" {
+			p = "index.html"
+		}
+		if _, err := fs.Stat(s.webFS, p); err == nil {
+			fileServer.ServeHTTP(w, r)
+			return
+		}
+		// Fallback to index.html for SPA routes
+		raw, err := fs.ReadFile(s.webFS, "index.html")
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write(raw)
+	})
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	s.mu.RLock()
+	p115Connected := s.p115Cli != nil
+	ocrOn := s.ocrClient != nil && s.ocrClient.Enabled()
+	s.mu.RUnlock()
+	govSt := s.p115Gov.Status(time.Now())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"service":        "loom-sorter",
+		"version":        s.cfg.Version,
+		"p115_connected": p115Connected,
+		"p115_risk":      govSt,
+		"ocr_enabled":    ocrOn,
+		"ts":             id.NowUTC(),
+	})
+}
+
+func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
+	plans, _ := s.store.ListPlans(10)
+	runs, _ := s.store.ListRuns(10)
+	inbox, _ := s.store.ListHandoffConsumed(10)
+	sources, _ := s.store.ListSources()
+	_, ruleRec, _ := s.currentRuleSet()
+	loomSt, _ := s.handoff.FetchLoomStatus(r.Context())
+
+	st := s.loadAppSettings()
+	localIdxCount, _ := s.store.CountLibraryIndex("local", st.LocalLibraryRoot)
+	p115IdxCount, _ := s.store.CountLibraryIndex("p115", st.P115LibraryRootCID)
+
+	draftCount := 0
+	for _, p := range plans {
+		if p.Status == "draft" || p.Status == "approved" {
+			draftCount++
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pending_plans":  draftCount,
+		"recent_plans":   plans,
+		"recent_runs":    runs,
+		"recent_handoff": inbox,
+		"sources_count":  len(sources),
+		"ruleset_ver":    ruleRec.Version,
+		"p115_risk":      s.p115Gov.Status(time.Now()),
+		"loom_status":    loomSt,
+		"library_index":  map[string]int{"local": localIdxCount, "p115": p115IdxCount},
+	})
+}
+
+func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	ch, unsub := s.bus.Subscribe(64)
+	defer unsub()
+
+	_, _ = w.Write([]byte("event: hello\ndata: {\"ok\":true}\n\n"))
+	flusher.Flush()
+	ticker := time.NewTicker(25 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ticker.C:
+			_, _ = w.Write([]byte(": keepalive\n\n"))
+			flusher.Flush()
+		case ev, open := <-ch:
+			if !open {
+				return
+			}
+			b, _ := json.Marshal(ev)
+			_, _ = w.Write([]byte("event: " + ev.Type + "\ndata: " + string(b) + "\n\n"))
+			flusher.Flush()
+		}
+	}
+}
+
+func (s *Server) handleLogs(w http.ResponseWriter, _ *http.Request) {
+	logs, err := s.store.ListLogs(250)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "DB_ERROR", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": logs})
+}
+
+func (s *Server) handleClearLogs(w http.ResponseWriter, _ *http.Request) {
+	_ = s.store.ClearLogs()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
+	st := s.loadAppSettings()
+	hc := s.loadHandoffConfig()
+	gc := s.loadGitConfig()
+	// Never echo plaintext secrets (S-SEC-02)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"app": map[string]any{
+			"local_media_root":     st.LocalMediaRoot,
+			"local_library_root":   st.LocalLibraryRoot,
+			"p115_library_root_cid": st.P115LibraryRootCID,
+			"trash_retention_days": st.TrashRetentionDays,
+			"ocr_url":              st.OCRURL,
+			"has_p115_cookie":      st.P115CookieSealed != "",
+		},
+		"handoff": map[string]any{
+			"enabled":            hc.Enabled,
+			"handoff_dir":        hc.HandoffDir,
+			"loom_url":           hc.LoomURL,
+			"poll_minutes":       hc.PollMinutes,
+			"has_loom_token":     hc.LoomTokenEnc != "",
+			"has_webhook_secret": hc.WebhookSecEnc != "",
+		},
+		"git": map[string]any{
+			"enabled":               gc.Enabled,
+			"repo":                  gc.Repo,
+			"branch":                gc.Branch,
+			"trees_dir":             gc.TreesDir,
+			"plans_dir":             gc.PlansDir,
+			"proxy_url":             gc.ProxyURL,
+			"auto_clean_after_exec": gc.AutoCleanAfterExec,
+			"has_token":             gc.TokenSealed != "",
+		},
+	})
+}
+
+func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		App *struct {
+			LocalMediaRoot     string `json:"local_media_root"`
+			LocalLibraryRoot   string `json:"local_library_root"`
+			P115LibraryRootCID string `json:"p115_library_root_cid"`
+			TrashRetentionDays int    `json:"trash_retention_days"`
+			OCRURL             string `json:"ocr_url"`
+			P115Cookie         string `json:"p115_cookie"`
+			ClearP115Cookie    bool   `json:"clear_p115_cookie"`
+		} `json:"app"`
+		Handoff *struct {
+			Enabled            bool   `json:"enabled"`
+			HandoffDir         string `json:"handoff_dir"`
+			LoomURL            string `json:"loom_url"`
+			PollMinutes        int    `json:"poll_minutes"`
+			LoomToken          string `json:"loom_token"`
+			ClearLoomToken     bool   `json:"clear_loom_token"`
+			WebhookSecret      string `json:"webhook_secret"`
+			ClearWebhookSecret bool   `json:"clear_webhook_secret"`
+		} `json:"handoff"`
+		Git *struct {
+			Enabled            bool   `json:"enabled"`
+			Repo               string `json:"repo"`
+			Branch             string `json:"branch"`
+			TreesDir           string `json:"trees_dir"`
+			PlansDir           string `json:"plans_dir"`
+			ProxyURL           string `json:"proxy_url"`
+			AutoCleanAfterExec bool   `json:"auto_clean_after_exec"`
+			Token              string `json:"token"`
+			ClearToken         bool   `json:"clear_token"`
+		} `json:"git"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+
+	if body.App != nil {
+		cur := s.loadAppSettings()
+		if body.App.LocalMediaRoot != "" {
+			cur.LocalMediaRoot = body.App.LocalMediaRoot
+		}
+		if body.App.LocalLibraryRoot != "" {
+			cur.LocalLibraryRoot = body.App.LocalLibraryRoot
+		}
+		if body.App.P115LibraryRootCID != "" {
+			cur.P115LibraryRootCID = body.App.P115LibraryRootCID
+		}
+		if body.App.TrashRetentionDays >= 7 && body.App.TrashRetentionDays <= 90 {
+			cur.TrashRetentionDays = body.App.TrashRetentionDays
+		}
+		cur.OCRURL = strings.TrimRight(strings.TrimSpace(body.App.OCRURL), "/")
+		if body.App.ClearP115Cookie {
+			cur.P115CookieSealed = ""
+		} else if strings.TrimSpace(body.App.P115Cookie) != "" {
+			sealed, err := s.store.Seal(strings.TrimSpace(body.App.P115Cookie))
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, "SEAL_ERROR", err.Error())
+				return
+			}
+			cur.P115CookieSealed = sealed
+			s.p115Gov.ResetCircuit()
+			_ = s.store.DeleteKV("p115_circuit_state")
+		}
+		_ = s.store.SetJSON("app_settings", cur)
+		s.reloadBackends()
+	}
+
+	if body.Handoff != nil {
+		cur := s.loadHandoffConfig()
+		cur.Enabled = body.Handoff.Enabled
+		cur.HandoffDir = strings.TrimSpace(body.Handoff.HandoffDir)
+		cur.LoomURL = strings.TrimRight(strings.TrimSpace(body.Handoff.LoomURL), "/")
+		if body.Handoff.PollMinutes > 0 {
+			cur.PollMinutes = body.Handoff.PollMinutes
+		}
+		if body.Handoff.ClearLoomToken {
+			cur.LoomTokenEnc = ""
+		} else if strings.TrimSpace(body.Handoff.LoomToken) != "" {
+			if sealed, err := s.store.Seal(strings.TrimSpace(body.Handoff.LoomToken)); err == nil {
+				cur.LoomTokenEnc = sealed
+			}
+		}
+		if body.Handoff.ClearWebhookSecret {
+			cur.WebhookSecEnc = ""
+		} else if strings.TrimSpace(body.Handoff.WebhookSecret) != "" {
+			if sealed, err := s.store.Seal(strings.TrimSpace(body.Handoff.WebhookSecret)); err == nil {
+				cur.WebhookSecEnc = sealed
+			}
+		}
+		_ = s.store.SetJSON("handoff_config", cur)
+	}
+
+	if body.Git != nil {
+		cur := s.loadGitConfig()
+		cur.Enabled = body.Git.Enabled
+		cur.Repo = strings.TrimSpace(body.Git.Repo)
+		cur.Branch = strings.TrimSpace(body.Git.Branch)
+		cur.TreesDir = strings.TrimSpace(body.Git.TreesDir)
+		cur.PlansDir = strings.TrimSpace(body.Git.PlansDir)
+		cur.ProxyURL = strings.TrimSpace(body.Git.ProxyURL)
+		cur.AutoCleanAfterExec = body.Git.AutoCleanAfterExec
+		if body.Git.ClearToken {
+			cur.TokenSealed = ""
+		} else if strings.TrimSpace(body.Git.Token) != "" {
+			if sealed, err := s.store.Seal(strings.TrimSpace(body.Git.Token)); err == nil {
+				cur.TokenSealed = sealed
+			}
+		}
+		_ = s.store.SetJSON("git_config", cur)
+	}
+
+	s.logEvent("info", "settings", "系统设置已更新")
+	s.handleGetSettings(w, r)
+}
+
+func (s *Server) handleListTokens(w http.ResponseWriter, _ *http.Request) {
+	list, err := s.store.ListAPITokens()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "DB_ERROR", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": list})
+}
+
+func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name  string `json:"name"`
+		Scope string `json:"scope"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	if strings.TrimSpace(body.Name) == "" {
+		body.Name = "API 令牌"
+	}
+	raw := make([]byte, 24)
+	_, _ = rand.Read(raw)
+	plaintext := "srt_" + hex.EncodeToString(raw)
+	tok, err := s.store.CreateAPIToken(body.Name, plaintext, body.Scope)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "DB_ERROR", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"token": tok, "plaintext": plaintext})
+}
+
+func (s *Server) handleDeleteToken(w http.ResponseWriter, r *http.Request) {
+	if err := s.store.DeleteAPIToken(r.PathValue("id")); err != nil {
+		writeErr(w, http.StatusInternalServerError, "DB_ERROR", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleSyncLibraryIndex(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Backend     string `json:"backend"`
+		LibraryRoot string `json:"library_root"`
+		MaxItems    int    `json:"max_items"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	if body.Backend == "" {
+		body.Backend = "local"
+	}
+	st := s.loadAppSettings()
+	if body.LibraryRoot == "" {
+		if body.Backend == "p115" {
+			body.LibraryRoot = st.P115LibraryRootCID
+		} else {
+			body.LibraryRoot = st.LocalLibraryRoot
+		}
+	}
+	if body.MaxItems <= 0 {
+		body.MaxItems = 2000
+	}
+	be, err := s.backendFor(body.Backend)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error(), "后端未配置")
+		return
+	}
+	rs, _, _ := s.currentRuleSet()
+	_, snap, err := s.scanner.RunScan(r.Context(), be, rs, scanner.StartOptions{
+		RootRef:         body.LibraryRoot,
+		TimeBudgetSec:   60,
+		MaxDirs:         120,
+		MaxItems:        body.MaxItems,
+		ComputeLocalSHA: true,
+	}, "")
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "SCAN_FAILED", err.Error())
+		return
+	}
+	var entries []storage.LibraryIndexEntry
+	now := id.NowUTC()
+	for _, it := range snap.Items {
+		if it.Kind == "file" && it.SHA1 != "" && it.Size > 0 {
+			ref := it.BackendRef.Path
+			if snap.Backend == "p115" {
+				ref = "fid:" + it.BackendRef.FID
+			}
+			entries = append(entries, storage.LibraryIndexEntry{
+				Backend:     snap.Backend,
+				LibraryRoot: body.LibraryRoot,
+				SHA1:        it.SHA1,
+				Size:        it.Size,
+				Ref:         ref,
+				Name:        it.Name,
+				UpdatedAt:   now,
+			})
+		}
+	}
+	if err := s.store.UpsertLibraryIndex(entries); err != nil {
+		writeErr(w, http.StatusInternalServerError, "INDEX_ERROR", err.Error())
+		return
+	}
+	s.logEvent("info", "index", "成品库 SHA1 指纹索引同步完成")
+	writeJSON(w, http.StatusOK, map[string]any{"indexed": len(entries), "snapshot_id": snap.ID})
+}
+
+func (s *Server) logEvent(level, topic, msg string) {
+	s.store.AppendLog(level, topic, msg)
+	s.bus.Publish("log", map[string]any{"level": level, "topic": topic, "message": msg})
+}
+
+type simpleErr string
+
+func (e simpleErr) Error() string { return string(e) }
+func httpError(code string) error { return simpleErr(code) }
+
+func writeJSON(w http.ResponseWriter, status int, data any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(data)
+}
+
+func writeErr(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, map[string]any{"error": code, "message": msg})
+}
+
+func listTrashDirsLocal(libraryRoot string) []map[string]any {
+	trashRoot := filepath.Join(libraryRoot, ".sorter-trash")
+	entries, err := os.ReadDir(trashRoot)
+	if err != nil {
+		return nil
+	}
+	var out []map[string]any
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		info, _ := e.Info()
+		mod := ""
+		if info != nil {
+			mod = id.FormatUTC(info.ModTime())
+		}
+		out = append(out, map[string]any{
+			"run_id":     e.Name(),
+			"path":       filepath.Join(trashRoot, e.Name()),
+			"updated_at": mod,
+		})
+	}
+	return out
+}
