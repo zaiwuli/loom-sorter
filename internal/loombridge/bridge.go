@@ -21,17 +21,20 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// LoomTask mirrors a task row in Loom's tasks table.
+// LoomTask mirrors a task row in Loom's tasks table with resolved sortable target.
 type LoomTask struct {
-	ID        int64  `json:"id"`
-	Kind      string `json:"kind"`
-	Title     string `json:"title"`
-	Status    string `json:"status"`
-	Stage     string `json:"stage"`
-	Detail    string `json:"detail"`
-	TargetCID string `json:"target_cid"`
-	CreatedAt int64  `json:"created_at"`
-	UpdatedAt int64  `json:"updated_at"`
+	ID              int64  `json:"id"`
+	Kind            string `json:"kind"`
+	Title           string `json:"title"`
+	Status          string `json:"status"`
+	Stage           string `json:"stage"`
+	Detail          string `json:"detail"`
+	TargetCID       string `json:"target_cid"`
+	CreatedAt       int64  `json:"created_at"`
+	UpdatedAt       int64  `json:"updated_at"`
+	ResolvedBackend string `json:"resolved_backend,omitempty"` // local | p115
+	ResolvedRef     string `json:"resolved_ref,omitempty"`     // local path or 115 CID
+	ResolvedLabel   string `json:"resolved_label,omitempty"`   // human-readable location
 }
 
 // State is a point-in-time read-only snapshot synced from /data/loom.db + /data/secret.key.
@@ -61,6 +64,7 @@ type State struct {
 	ActiveLockedCIDs   []string   `json:"active_locked_cids,omitempty"`
 	ActiveTasks        []LoomTask `json:"active_tasks,omitempty"`
 	RecentCompleted    []LoomTask `json:"recent_completed,omitempty"`
+	AllTasks           []LoomTask `json:"all_tasks,omitempty"`
 }
 
 // Bridge performs read-only hot-sync against Loom's shared /data/loom.db and /data/secret.key.
@@ -255,10 +259,27 @@ func (b *Bridge) readOnce(ctx context.Context) State {
 	}
 
 	activeTasks, lockedCIDs := queryActiveTasks(ctx, db)
+	allTasks := queryAllTasks(ctx, db, 120)
+	for i := range activeTasks {
+		resolveTaskTarget(&activeTasks[i], st)
+	}
+	for i := range allTasks {
+		resolveTaskTarget(&allTasks[i], st)
+	}
+	var recentDone []LoomTask
+	for _, t := range allTasks {
+		if t.Status == "done" {
+			recentDone = append(recentDone, t)
+			if len(recentDone) >= 20 {
+				break
+			}
+		}
+	}
 	st.ActiveTasks = activeTasks
 	st.ActiveTaskCount = len(activeTasks)
 	st.ActiveLockedCIDs = lockedCIDs
-	st.RecentCompleted = queryRecentCompletedTasks(ctx, db, 20)
+	st.RecentCompleted = recentDone
+	st.AllTasks = allTasks
 
 	return st
 }
@@ -310,15 +331,14 @@ func queryActiveTasks(ctx context.Context, db *sql.DB) ([]LoomTask, []string) {
 	return tasks, locked
 }
 
-func queryRecentCompletedTasks(ctx context.Context, db *sql.DB, limit int) []LoomTask {
+func queryAllTasks(ctx context.Context, db *sql.DB, limit int) []LoomTask {
 	if limit <= 0 {
-		limit = 20
+		limit = 120
 	}
 	rows, err := db.QueryContext(ctx, `
 		SELECT id, kind, title, status, stage, detail, target_cid, created_at, updated_at
 		FROM tasks
-		WHERE status = 'done'
-		ORDER BY updated_at DESC LIMIT ?`, limit)
+		ORDER BY id DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil
 	}
@@ -332,6 +352,133 @@ func queryRecentCompletedTasks(ctx context.Context, db *sql.DB, limit int) []Loo
 		out = append(out, t)
 	}
 	return out
+}
+
+// resolveTaskTarget infers the concrete sortable backend (local or p115) and path/CID for a Loom task.
+func resolveTaskTarget(t *LoomTask, st State) {
+	// 1. Check for local extract output embedded in detail (e.g. "输出：extract:/2026-12-10/foo · 交接清单：...").
+	if rawOut := extractDetailOutputRef(t.Detail); rawOut != "" {
+		if resolved := resolveLocalAliasPath(rawOut, st); resolved != "" {
+			t.ResolvedBackend = "local"
+			t.ResolvedRef = resolved
+			t.ResolvedLabel = resolved
+			return
+		}
+	}
+	// 2. Check explicit 115 target_cid.
+	cid := strings.TrimSpace(t.TargetCID)
+	if cid != "" && cid != "0" {
+		t.ResolvedBackend = "p115"
+		t.ResolvedRef = cid
+		if cid == st.ExtractOutputCID && st.ExtractOutputName != "" {
+			t.ResolvedLabel = "115: " + st.ExtractOutputName
+		} else if cid == st.CloudRootCID && st.CloudRootName != "" {
+			t.ResolvedLabel = "115: " + st.CloudRootName
+		} else if cid == st.OfflineCID && st.OfflineName != "" {
+			t.ResolvedLabel = "115: " + st.OfflineName
+		} else {
+			t.ResolvedLabel = "115 CID " + cid
+		}
+		return
+	}
+	// 3. Fallback by task kind to Loom's configured output locations.
+	if t.Kind == "extract" {
+		if strings.Contains(t.Detail, "本地") || t.Stage == "local_extract" {
+			if st.LocalExtractOutput != "" {
+				t.ResolvedBackend = "local"
+				t.ResolvedRef = st.LocalExtractOutput
+				t.ResolvedLabel = st.LocalExtractOutput
+				return
+			}
+		}
+		if st.ExtractOutputCID != "" && st.ExtractOutputCID != "0" {
+			t.ResolvedBackend = "p115"
+			t.ResolvedRef = st.ExtractOutputCID
+			name := st.ExtractOutputName
+			if name == "" {
+				name = "Loom 解压输出"
+			}
+			t.ResolvedLabel = "115: " + name
+			return
+		}
+		if st.LocalExtractOutput != "" {
+			t.ResolvedBackend = "local"
+			t.ResolvedRef = st.LocalExtractOutput
+			t.ResolvedLabel = st.LocalExtractOutput
+			return
+		}
+	} else {
+		if st.OfflineCID != "" && st.OfflineCID != "0" {
+			t.ResolvedBackend = "p115"
+			t.ResolvedRef = st.OfflineCID
+			name := st.OfflineName
+			if name == "" {
+				name = "离线下载"
+			}
+			t.ResolvedLabel = "115: " + name
+			return
+		}
+		if st.CloudRootCID != "" && st.CloudRootCID != "0" {
+			t.ResolvedBackend = "p115"
+			t.ResolvedRef = st.CloudRootCID
+			t.ResolvedLabel = "115: " + st.CloudRootName
+			return
+		}
+	}
+}
+
+func extractDetailOutputRef(detail string) string {
+	for _, marker := range []string{"输出：", "输出:", "output:"} {
+		idx := strings.Index(detail, marker)
+		if idx < 0 {
+			continue
+		}
+		rest := strings.TrimSpace(detail[idx+len(marker):])
+		for _, sep := range []string{" · ", "·", "，", "\n", "\r", "（", "("} {
+			if sIdx := strings.Index(rest, sep); sIdx >= 0 {
+				rest = rest[:sIdx]
+			}
+		}
+		rest = strings.TrimSpace(rest)
+		if rest != "" {
+			return rest
+		}
+	}
+	return ""
+}
+
+func resolveLocalAliasPath(ref string, st State) string {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return ""
+	}
+	aliases := []struct {
+		prefix string
+		root   string
+	}{
+		{"extract:/", st.LocalExtractOutput},
+		{"extract:", st.LocalExtractOutput},
+		{"work:/", st.LocalWorkDir},
+		{"work:", st.LocalWorkDir},
+		{"media:/", st.LocalMediaRoot},
+		{"media:", st.LocalMediaRoot},
+	}
+	for _, a := range aliases {
+		if strings.HasPrefix(ref, a.prefix) {
+			if strings.TrimSpace(a.root) == "" {
+				return ""
+			}
+			rel := strings.TrimPrefix(ref[len(a.prefix):], "/")
+			if rel == "" {
+				return filepath.Clean(a.root)
+			}
+			return filepath.Join(a.root, filepath.FromSlash(rel))
+		}
+	}
+	if strings.HasPrefix(ref, "/") || (len(ref) >= 3 && ref[1] == ':' && (ref[2] == '\\' || ref[2] == '/')) {
+		return filepath.Clean(ref)
+	}
+	return ""
 }
 
 func loadLoomAEAD(keyPath, overrideHex string) (cipher.AEAD, error) {

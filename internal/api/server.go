@@ -320,6 +320,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/overview", s.handleOverview)
 	mux.HandleFunc("GET /api/v1/loom-bridge", s.handleGetLoomBridge)
 	mux.HandleFunc("POST /api/v1/loom-bridge/sync", s.handleSyncLoomBridge)
+	mux.HandleFunc("GET /api/v1/loom-tasks", s.handleListLoomTasks)
+	mux.HandleFunc("POST /api/v1/loom-tasks/{id}/status", s.handleUpdateLoomTaskStatus)
 
 	// Workbench: Directory Browse, Folder Policies & In-Memory Live Preview
 	mux.HandleFunc("GET /api/v1/browse", s.handleBrowse)

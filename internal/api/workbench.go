@@ -185,6 +185,151 @@ func (s *Server) handleSyncLoomBridge(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, st)
 }
 
+type loomTaskSortState struct {
+	SortStatus string `json:"sort_status"` // pending | sorted | ignored
+	LastPlanID string `json:"last_plan_id,omitempty"`
+	UpdatedAt  string `json:"updated_at,omitempty"`
+}
+
+func (s *Server) loadLoomTaskStates() map[string]loomTaskSortState {
+	m := map[string]loomTaskSortState{}
+	_, _ = s.store.GetJSON("loom_task_states", &m)
+	return m
+}
+
+func (s *Server) saveLoomTaskState(taskID string, st loomTaskSortState) error {
+	m := s.loadLoomTaskStates()
+	if st.SortStatus == "" || st.SortStatus == "pending" {
+		delete(m, taskID)
+	} else {
+		st.UpdatedAt = id.NowUTC()
+		m[taskID] = st
+	}
+	return s.store.SetJSON("loom_task_states", m)
+}
+
+func (s *Server) handleListLoomTasks(w http.ResponseWriter, r *http.Request) {
+	s.mu.RLock()
+	p115Connected := s.p115Cli != nil
+	s.mu.RUnlock()
+	if s.bridge == nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"available":      false,
+			"error":          "桥接未初始化",
+			"p115_connected": p115Connected,
+			"items":          []any{},
+		})
+		return
+	}
+	br, _ := s.bridge.SyncIfChanged(r.Context())
+	states := s.loadLoomTaskStates()
+	type taskItem struct {
+		ID              int64  `json:"id"`
+		Kind            string `json:"kind"`
+		Title           string `json:"title"`
+		Status          string `json:"status"`
+		Stage           string `json:"stage"`
+		Detail          string `json:"detail"`
+		TargetCID       string `json:"target_cid"`
+		CreatedAt       int64  `json:"created_at"`
+		UpdatedAt       int64  `json:"updated_at"`
+		ResolvedBackend string `json:"resolved_backend,omitempty"`
+		ResolvedRef     string `json:"resolved_ref,omitempty"`
+		ResolvedLabel   string `json:"resolved_label,omitempty"`
+		SortStatus      string `json:"sort_status"`
+		LastPlanID      string `json:"last_plan_id,omitempty"`
+		SortedAt        string `json:"sorted_at,omitempty"`
+		CanSort         bool   `json:"can_sort"`
+	}
+	items := make([]taskItem, 0, len(br.AllTasks))
+	stats := map[string]int{
+		"total":        len(br.AllTasks),
+		"pending_sort": 0,
+		"active":       0,
+		"sorted":       0,
+		"ignored":      0,
+		"failed":       0,
+	}
+	for _, t := range br.AllTasks {
+		key := fmt.Sprintf("%d", t.ID)
+		ss := states[key]
+		sortStatus := ss.SortStatus
+		if sortStatus == "" {
+			sortStatus = "pending"
+		}
+		canSort := t.Status == "done" && t.ResolvedRef != "" && (t.ResolvedBackend == "local" || p115Connected)
+		switch t.Status {
+		case "running", "queued", "paused":
+			stats["active"]++
+		case "failed":
+			stats["failed"]++
+		case "done":
+			switch sortStatus {
+			case "sorted":
+				stats["sorted"]++
+			case "ignored":
+				stats["ignored"]++
+			default:
+				stats["pending_sort"]++
+			}
+		}
+		items = append(items, taskItem{
+			ID:              t.ID,
+			Kind:            t.Kind,
+			Title:           t.Title,
+			Status:          t.Status,
+			Stage:           t.Stage,
+			Detail:          t.Detail,
+			TargetCID:       t.TargetCID,
+			CreatedAt:       t.CreatedAt,
+			UpdatedAt:       t.UpdatedAt,
+			ResolvedBackend: t.ResolvedBackend,
+			ResolvedRef:     t.ResolvedRef,
+			ResolvedLabel:   t.ResolvedLabel,
+			SortStatus:      sortStatus,
+			LastPlanID:      ss.LastPlanID,
+			SortedAt:        ss.UpdatedAt,
+			CanSort:         canSort,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"available":      br.Available,
+		"db_path":        br.DBPath,
+		"error":          br.Error,
+		"last_synced_at": br.LastSyncedAt,
+		"p115_connected": p115Connected,
+		"stats":          stats,
+		"items":          items,
+	})
+}
+
+func (s *Server) handleUpdateLoomTaskStatus(w http.ResponseWriter, r *http.Request) {
+	taskID := strings.TrimSpace(r.PathValue("id"))
+	if taskID == "" {
+		writeErr(w, http.StatusBadRequest, "TASK_ID_REQUIRED", "缺少任务 ID")
+		return
+	}
+	var body struct {
+		SortStatus string `json:"sort_status"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	st := strings.TrimSpace(body.SortStatus)
+	switch st {
+	case "pending", "sorted", "ignored":
+	default:
+		writeErr(w, http.StatusBadRequest, "INVALID_STATUS", "sort_status 必须为 pending、sorted 或 ignored")
+		return
+	}
+	if err := s.saveLoomTaskState(taskID, loomTaskSortState{SortStatus: st}); err != nil {
+		writeErr(w, http.StatusInternalServerError, "DB_ERROR", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": taskID, "sort_status": st})
+}
+
 func (s *Server) handleListFolderPolicies(w http.ResponseWriter, r *http.Request) {
 	backend := strings.TrimSpace(r.URL.Query().Get("backend"))
 	list, err := s.store.ListFolderPolicies(backend)
@@ -580,6 +725,7 @@ func (s *Server) handleWorkbenchExecute(w http.ResponseWriter, r *http.Request) 
 		ConfirmDestructive []string               `json:"confirm_destructive"`
 		ConfirmLargeBatch  bool                   `json:"confirm_large_batch"`
 		Overrides          []storage.PlanOverride `json:"overrides"`
+		LoomTaskID         int64                  `json:"loom_task_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
@@ -655,6 +801,12 @@ func (s *Server) handleWorkbenchExecute(w http.ResponseWriter, r *http.Request) 
 	if err := s.store.SavePlan(plan); err != nil {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", err.Error())
 		return
+	}
+	if body.LoomTaskID > 0 {
+		_ = s.saveLoomTaskState(fmt.Sprintf("%d", body.LoomTaskID), loomTaskSortState{
+			SortStatus: "sorted",
+			LastPlanID: plan.ID,
+		})
 	}
 	s.logEvent("info", "workbench", fmt.Sprintf("工作台原地审批并启动计划 %s (%d 项操作)", plan.ID, len(plan.Operations)))
 
