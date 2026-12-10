@@ -791,3 +791,59 @@ func (s *Store) ClearLogs() error {
 	_, err := s.writeDB.Exec(`DELETE FROM event_logs`)
 	return err
 }
+
+// --- Folder Policies (Package Boundary State Machine) ---
+
+func (s *Store) ListFolderPolicies(backend string) ([]FolderPolicy, error) {
+	var rows *sql.Rows
+	var err error
+	if strings.TrimSpace(backend) != "" {
+		rows, err = s.readDB.Query(`SELECT id, backend, folder_key, name, rel_path, policy, note, updated_at FROM folder_policies WHERE backend = ? ORDER BY updated_at DESC`, strings.TrimSpace(backend))
+	} else {
+		rows, err = s.readDB.Query(`SELECT id, backend, folder_key, name, rel_path, policy, note, updated_at FROM folder_policies ORDER BY updated_at DESC`)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []FolderPolicy
+	for rows.Next() {
+		var p FolderPolicy
+		if err := rows.Scan(&p.ID, &p.Backend, &p.FolderKey, &p.Name, &p.RelPath, &p.Policy, &p.Note, &p.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpsertFolderPolicy(p FolderPolicy) (FolderPolicy, error) {
+	if p.ID == "" {
+		p.ID = id.NewULID()
+	}
+	p.Backend = strings.TrimSpace(p.Backend)
+	p.FolderKey = strings.TrimSpace(p.FolderKey)
+	p.Policy = strings.ToUpper(strings.TrimSpace(p.Policy))
+	p.UpdatedAt = id.NowUTC()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := s.writeDB.Exec(`
+		INSERT INTO folder_policies(id, backend, folder_key, name, rel_path, policy, note, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(backend, folder_key) DO UPDATE SET
+			name=CASE WHEN excluded.name != '' THEN excluded.name ELSE folder_policies.name END,
+			rel_path=CASE WHEN excluded.rel_path != '' THEN excluded.rel_path ELSE folder_policies.rel_path END,
+			policy=excluded.policy,
+			note=excluded.note,
+			updated_at=excluded.updated_at`,
+		p.ID, p.Backend, p.FolderKey, p.Name, p.RelPath, p.Policy, p.Note, p.UpdatedAt,
+	)
+	return p, err
+}
+
+func (s *Store) DeleteFolderPolicy(backend, folderKey string) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := s.writeDB.Exec(`DELETE FROM folder_policies WHERE backend = ? AND folder_key = ?`, strings.TrimSpace(backend), strings.TrimSpace(folderKey))
+	return err
+}

@@ -21,6 +21,7 @@ import (
 	"github.com/zaiwuli/loom-sorter/internal/external"
 	"github.com/zaiwuli/loom-sorter/internal/handoff"
 	"github.com/zaiwuli/loom-sorter/internal/id"
+	"github.com/zaiwuli/loom-sorter/internal/loombridge"
 	"github.com/zaiwuli/loom-sorter/internal/ocr"
 	"github.com/zaiwuli/loom-sorter/internal/p115"
 	"github.com/zaiwuli/loom-sorter/internal/rules"
@@ -46,15 +47,19 @@ type Server struct {
 	scanner  *scanner.Scanner
 	exec     *executor.Executor
 	handoff  *handoff.Consumer
+	bridge   *loombridge.Bridge
 	webFS    fs.FS
 
-	mu        sync.RWMutex
-	localBE   *adapter.LocalBackend
-	p115Gov   *p115.Governor
-	p115GW    *p115.Gateway
-	p115Cli   *p115.Client
-	p115BE    *adapter.Cloud115Backend
-	ocrClient *ocr.Client
+	mu           sync.RWMutex
+	localBE      *adapter.LocalBackend
+	p115Gov      *p115.Governor
+	p115GW       *p115.Gateway
+	p115Cli      *p115.Client
+	p115BE       *adapter.Cloud115Backend
+	p115Source   string // manual | loom_bridge | none
+	ocrClient    *ocr.Client
+	previewMu    sync.RWMutex
+	previewSnaps map[string]cachedPreviewSnap
 
 	stopCh chan struct{}
 }
@@ -97,47 +102,12 @@ func NewServer(cfg config.Config, store *storage.Store, webFS fs.FS) (*Server, e
 		}
 	}
 
-	if res, err := handoff.InheritFromLoom(cfg.LoomDataDir, cfg.MediaRoot, store, func(cookie string, forceCookie bool, cloudRootCID, loomMediaRoot string) error {
-		st := s.loadAppSettings()
-		changed := false
-		if cookie != "" && (forceCookie || st.P115CookieSealed == "") {
-			if sealed, err := store.Seal(cookie); err == nil {
-				st.P115CookieSealed = sealed
-				changed = true
-			}
-		}
-		if cloudRootCID != "" && cloudRootCID != "0" && (st.P115LibraryRootCID == "" || st.P115LibraryRootCID == "0") {
-			st.P115LibraryRootCID = cloudRootCID
-			changed = true
-		}
-		if loomMediaRoot != "" && st.LocalMediaRoot == cfg.MediaRoot {
-			if info, err := os.Stat(loomMediaRoot); err == nil && info.IsDir() {
-				st.LocalMediaRoot = loomMediaRoot
-				if st.LocalLibraryRoot == cfg.MediaRoot {
-					st.LocalLibraryRoot = loomMediaRoot
-				}
-				changed = true
-			}
-		}
-		if changed {
-			return store.SetJSON("app_settings", st)
-		}
-		return nil
-	}); err == nil {
-		if res.CookieSynced {
-			s.p115GW.ResetCooldown()
-			s.logEvent("info", "handoff", "已从 Loom 自动同步最新 115 Cookie")
-		} else if res.Inherited {
-			s.logEvent("info", "handoff", "已从 Loom 数据目录自动继承配置")
-		}
-	}
-
-	if s.cfg.LoomURL == "" {
-		if detected := handoff.DetectLoomURL(); detected != "" {
-			s.cfg.LoomURL = detected
-		}
-	}
-
+	s.previewSnaps = make(map[string]cachedPreviewSnap)
+	s.bridge = loombridge.New(cfg.EffectiveLoomDataDir(), cfg.LoomSecretKey, func(_, cur loombridge.State) {
+		s.applyLoomBridgeState(cur)
+	})
+	initBridge := s.bridge.SyncNow(context.Background())
+	s.applyLoomBridgeState(initBridge)
 	s.reloadBackends()
 	s.handoff = handoff.NewConsumer(store, s.loadHandoffConfig)
 	s.exec = executor.New(store, bus, s.handoff)
@@ -152,6 +122,7 @@ func NewServer(cfg config.Config, store *storage.Store, webFS fs.FS) (*Server, e
 	}
 
 	go s.handoffReconcileLoop()
+	go s.loomBridgeSyncLoop()
 	return s, nil
 }
 
@@ -178,6 +149,11 @@ func (s *Server) loadAppSettings() AppSettings {
 	}
 	if st.LocalLibraryRoot == "" {
 		st.LocalLibraryRoot = st.LocalMediaRoot
+	}
+	if (st.P115LibraryRootCID == "" || st.P115LibraryRootCID == "0") && s.bridge != nil {
+		if br := s.bridge.State(); br.Available && br.CloudRootCID != "" {
+			st.P115LibraryRootCID = br.CloudRootCID
+		}
 	}
 	if st.P115LibraryRootCID == "" {
 		st.P115LibraryRootCID = "0"
@@ -218,22 +194,74 @@ func (s *Server) loadGitConfig() external.GitConfig {
 	return gc
 }
 
+func (s *Server) loomBridgeSyncLoop() {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case <-ticker.C:
+			if s.bridge == nil {
+				continue
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, _ = s.bridge.SyncIfChanged(ctx)
+			cancel()
+		}
+	}
+}
+
+func (s *Server) applyLoomBridgeState(br loombridge.State) {
+	if br.CircuitOpen && br.CircuitUntilUnix > time.Now().Unix() {
+		s.p115Gov.RestoreCircuit(time.Unix(br.CircuitUntilUnix, 0), "LOOM:"+br.CircuitCode)
+	}
+	s.reloadBackends()
+	if s.bus != nil {
+		s.bus.Publish("loom.bridge", map[string]any{
+			"available":         br.Available,
+			"has_p115_cookie":   br.HasP115Cookie,
+			"circuit_open":      br.CircuitOpen,
+			"active_task_count": br.ActiveTaskCount,
+		})
+	}
+}
+
 func (s *Server) reloadBackends() {
 	st := s.loadAppSettings()
 	allowed := []string{st.LocalMediaRoot}
 	if st.LocalLibraryRoot != "" && st.LocalLibraryRoot != st.LocalMediaRoot {
 		allowed = append(allowed, st.LocalLibraryRoot)
 	}
+	var br loombridge.State
+	if s.bridge != nil {
+		br = s.bridge.State()
+		if br.LocalMediaRoot != "" {
+			allowed = append(allowed, br.LocalMediaRoot)
+		}
+		if br.LocalExtractOutput != "" {
+			allowed = append(allowed, br.LocalExtractOutput)
+		}
+	}
 	localBE := adapter.NewLocalBackend(allowed, s.store.DataDir())
 
 	var cli *p115.Client
 	var p115BE *adapter.Cloud115Backend
+	p115Src := "none"
 	if st.P115CookieSealed != "" {
 		if cookie, err := s.store.Unseal(st.P115CookieSealed); err == nil && cookie != "" {
 			if c, err := p115.NewClient(cookie, s.p115Gov); err == nil {
 				cli = c
 				p115BE = adapter.NewCloud115Backend(c, s.p115GW)
+				p115Src = "manual"
 			}
+		}
+	}
+	if cli == nil && br.Available && br.P115Cookie != "" {
+		if c, err := p115.NewClient(br.P115Cookie, s.p115Gov); err == nil {
+			cli = c
+			p115BE = adapter.NewCloud115Backend(c, s.p115GW)
+			p115Src = "loom_bridge"
 		}
 	}
 
@@ -241,6 +269,7 @@ func (s *Server) reloadBackends() {
 	s.localBE = localBE
 	s.p115Cli = cli
 	s.p115BE = p115BE
+	s.p115Source = p115Src
 	s.ocrClient = ocr.NewClient(st.OCRURL)
 	s.mu.Unlock()
 }
@@ -281,6 +310,16 @@ func (s *Server) Handler() http.Handler {
 	// Core & Telemetry
 	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
 	mux.HandleFunc("GET /api/v1/overview", s.handleOverview)
+	mux.HandleFunc("GET /api/v1/loom-bridge", s.handleGetLoomBridge)
+	mux.HandleFunc("POST /api/v1/loom-bridge/sync", s.handleSyncLoomBridge)
+
+	// Workbench: Directory Browse, Folder Policies & In-Memory Live Preview
+	mux.HandleFunc("GET /api/v1/browse", s.handleBrowse)
+	mux.HandleFunc("GET /api/v1/folder-policies", s.handleListFolderPolicies)
+	mux.HandleFunc("PUT /api/v1/folder-policies", s.handleUpsertFolderPolicy)
+	mux.HandleFunc("DELETE /api/v1/folder-policies", s.handleDeleteFolderPolicy)
+	mux.HandleFunc("POST /api/v1/workbench/preview", s.handleWorkbenchPreview)
+	mux.HandleFunc("POST /api/v1/workbench/execute", s.handleWorkbenchExecute)
 	mux.HandleFunc("GET /api/v1/events", s.handleSSE)
 	mux.HandleFunc("GET /api/v1/logs", s.handleLogs)
 	mux.HandleFunc("DELETE /api/v1/logs", s.handleClearLogs)
@@ -302,6 +341,7 @@ func (s *Server) Handler() http.Handler {
 	// Rules & RulePatch
 	mux.HandleFunc("GET /api/v1/rules", s.handleGetRules)
 	mux.HandleFunc("PUT /api/v1/rules", s.handleSaveRules)
+	mux.HandleFunc("POST /api/v1/rules/render", s.handleRenderRules)
 	mux.HandleFunc("GET /api/v1/rules/versions", s.handleListRuleVersions)
 	mux.HandleFunc("GET /api/v1/rules/diff", s.handleDiffRules)
 	mux.HandleFunc("POST /api/v1/rules/restore", s.handleRestoreRuleVersion)
@@ -477,6 +517,14 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 			draftCount++
 		}
 	}
+	var bridgeSt loombridge.State
+	if s.bridge != nil {
+		bridgeSt, _ = s.bridge.SyncIfChanged(r.Context())
+	}
+	s.mu.RLock()
+	p115Connected := s.p115Cli != nil
+	p115Src := s.p115Source
+	s.mu.RUnlock()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"pending_plans":  draftCount,
 		"recent_plans":   plans,
@@ -484,8 +532,11 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"recent_handoff": inbox,
 		"sources_count":  len(sources),
 		"ruleset_ver":    ruleRec.Version,
+		"p115_connected": p115Connected,
+		"p115_source":    p115Src,
 		"p115_risk":      s.p115Gov.Status(time.Now()),
 		"loom_status":    loomSt,
+		"loom_bridge":    bridgeSt,
 		"library_index":  map[string]int{"local": localIdxCount, "p115": p115IdxCount},
 	})
 }
@@ -542,8 +593,17 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 	st := s.loadAppSettings()
 	hc := s.loadHandoffConfig()
 	gc := s.loadGitConfig()
+	s.mu.RLock()
+	p115Src := s.p115Source
+	s.mu.RUnlock()
+	var bridgeSt loombridge.State
+	if s.bridge != nil {
+		bridgeSt = s.bridge.State()
+	}
 	// Never echo plaintext secrets (S-SEC-02)
 	writeJSON(w, http.StatusOK, map[string]any{
+		"loom_bridge":     bridgeSt,
+		"sorter_data_dir": s.store.DataDir(),
 		"app": map[string]any{
 			"local_media_root":      st.LocalMediaRoot,
 			"local_library_root":    st.LocalLibraryRoot,
@@ -551,6 +611,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 			"trash_retention_days":  st.TrashRetentionDays,
 			"ocr_url":               st.OCRURL,
 			"has_p115_cookie":       st.P115CookieSealed != "",
+			"p115_source":           p115Src,
 		},
 		"handoff": map[string]any{
 			"enabled":            hc.Enabled,

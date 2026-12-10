@@ -10,8 +10,10 @@ import (
 // Config holds runtime configuration for loom-sorter.
 type Config struct {
 	ListenAddr         string
-	DataDir            string
-	LoomDataDir        string
+	DataDir            string // Shared /data root (also where Loom's loom.db & secret.key live)
+	SorterDataDir      string // Isolated Sorter state dir (default: <DataDir>/sorter)
+	LoomDataDir        string // Loom /data dir for read-only bridge (default: <DataDir> or <DataDir>/loom)
+	LoomSecretKey      string // Optional LOOM_SECRET_KEY hex override for decrypting loom.db
 	MediaRoot          string
 	WorkDir            string
 	HandoffDir         string
@@ -25,17 +27,47 @@ type Config struct {
 	Version            string
 }
 
+// EffectiveSorterDataDir returns the isolated directory where Sorter stores sorter.db, secret.key, journal, and backups.
+func (c Config) EffectiveSorterDataDir() string {
+	if strings.TrimSpace(c.SorterDataDir) != "" {
+		return c.SorterDataDir
+	}
+	base := strings.TrimSpace(c.DataDir)
+	if base == "" {
+		base = "./data"
+	}
+	return filepath.Join(base, "sorter")
+}
+
+// EffectiveLoomDataDir returns the shared /data directory where Loom stores loom.db and secret.key.
+func (c Config) EffectiveLoomDataDir() string {
+	if strings.TrimSpace(c.LoomDataDir) != "" {
+		return c.LoomDataDir
+	}
+	base := strings.TrimSpace(c.DataDir)
+	if base == "" {
+		base = "./data"
+	}
+	return base
+}
+
 // Load reads configuration from SORTER_* (with LOOM_* fallback) environment variables.
 func Load() Config {
-	rawDataDir := strings.TrimSpace(os.Getenv("SORTER_DATA_DIR"))
-	baseDataDir := rawDataDir
+	baseDataDir := strings.TrimSpace(os.Getenv("SORTER_DATA_DIR"))
 	if baseDataDir == "" {
-		baseDataDir = "/data"
+		baseDataDir = "./data"
 	}
 	baseDataDir = filepath.Clean(baseDataDir)
 
-	dataDir := resolveSorterDataDir(baseDataDir)
+	sorterDataDir := strings.TrimSpace(os.Getenv("SORTER_STATE_DIR"))
+	if sorterDataDir == "" {
+		sorterDataDir = resolveSorterDataDir(baseDataDir)
+	} else {
+		sorterDataDir = filepath.Clean(sorterDataDir)
+	}
+
 	loomDataDir := resolveLoomDataDir(baseDataDir)
+	loomSecret := firstEnv("LOOM_SECRET_KEY", "ZHIJI_SECRET_KEY")
 
 	workDir := firstEnv("SORTER_WORK_DIR", "LOOM_WORK_DIR", "ZHIJI_WORK_DIR")
 	if workDir == "" {
@@ -69,8 +101,10 @@ func Load() Config {
 
 	return Config{
 		ListenAddr:         envOr("SORTER_LISTEN", ":5657"),
-		DataDir:            dataDir,
+		DataDir:            baseDataDir,
+		SorterDataDir:      sorterDataDir,
 		LoomDataDir:        loomDataDir,
+		LoomSecretKey:      loomSecret,
 		MediaRoot:          filepath.Clean(mediaRoot),
 		WorkDir:            filepath.Clean(workDir),
 		HandoffDir:         handoffDir,
@@ -81,28 +115,23 @@ func Load() Config {
 		P115HourlyLimit:    hourly,
 		P115DailyLimit:     daily,
 		TrashRetentionDays: retention,
-		Version:            envOr("SORTER_VERSION", "1.0.0"),
+		Version:            envOr("SORTER_VERSION", "1.1.0"),
 	}
 }
 
 func resolveSorterDataDir(baseDataDir string) string {
 	baseName := filepath.Base(baseDataDir)
-	if baseName == "loom-sorter-data" || baseName == "loom-sorter" {
-		_ = os.MkdirAll(baseDataDir, 0o755)
+	if baseName == "sorter" || baseName == "loom-sorter-data" || baseName == "loom-sorter" {
 		return baseDataDir
 	}
-	// Backward compatibility: if sorter.db already exists directly in baseDataDir, keep using it.
-	if fileExists(filepath.Join(baseDataDir, "sorter.db")) {
+	// Backward compatibility: keep using existing legacy subdir if already initialized.
+	if fileExists(filepath.Join(baseDataDir, "loom-sorter-data", "sorter.db")) {
+		return filepath.Join(baseDataDir, "loom-sorter-data")
+	}
+	if fileExists(filepath.Join(baseDataDir, "sorter.db")) && !fileExists(filepath.Join(baseDataDir, "loom.db")) {
 		return baseDataDir
 	}
-	// Auto-create clearly prefixed subdirs under shared /data: loom/ and loom-sorter-data/
-	sorterSub := filepath.Join(baseDataDir, "loom-sorter-data")
-	loomSub := filepath.Join(baseDataDir, "loom")
-	if err := os.MkdirAll(sorterSub, 0o755); err == nil {
-		_ = os.MkdirAll(loomSub, 0o755)
-		return sorterSub
-	}
-	return baseDataDir
+	return filepath.Join(baseDataDir, "sorter")
 }
 
 func resolveLoomDataDir(baseDataDir string) string {
@@ -110,15 +139,15 @@ func resolveLoomDataDir(baseDataDir string) string {
 		return filepath.Clean(explicit)
 	}
 	candidates := []string{
-		filepath.Join(baseDataDir, "loom"),
 		baseDataDir,
+		filepath.Join(baseDataDir, "loom"),
 	}
 	for _, dir := range candidates {
 		if fileExists(filepath.Join(dir, "loom.db")) {
 			return dir
 		}
 	}
-	return filepath.Join(baseDataDir, "loom")
+	return baseDataDir
 }
 
 func resolveHandoffDir(workDir, loomDataDir, baseDataDir string) string {
@@ -133,7 +162,7 @@ func resolveHandoffDir(workDir, loomDataDir, baseDataDir string) string {
 			return dir
 		}
 	}
-	return filepath.Join(loomDataDir, "handoff")
+	return filepath.Join(workDir, ".loom-handoff")
 }
 
 func fileExists(p string) bool {

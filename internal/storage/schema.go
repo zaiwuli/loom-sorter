@@ -230,6 +230,24 @@ CREATE TABLE IF NOT EXISTS event_logs (
 CREATE INDEX IF NOT EXISTS idx_event_logs_ts ON event_logs(id DESC);
 `,
 	},
+	{
+		version: 2,
+		name:    "folder_policies_state_machine",
+		sql: `
+CREATE TABLE IF NOT EXISTS folder_policies (
+	id         TEXT PRIMARY KEY,
+	backend    TEXT NOT NULL,
+	folder_key TEXT NOT NULL,
+	name       TEXT NOT NULL DEFAULT '',
+	rel_path   TEXT NOT NULL DEFAULT '',
+	policy     TEXT NOT NULL,
+	note       TEXT NOT NULL DEFAULT '',
+	updated_at TEXT NOT NULL,
+	UNIQUE(backend, folder_key)
+);
+CREATE INDEX IF NOT EXISTS idx_folder_policies_backend ON folder_policies(backend);
+`,
+	},
 }
 
 func (s *Store) migrate() error {

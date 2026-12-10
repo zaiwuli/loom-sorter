@@ -17,7 +17,7 @@ import (
 
 func main() {
 	cfg := config.Load()
-	store, err := storage.Open(cfg.DataDir, cfg.SecretKey)
+	store, err := storage.Open(cfg.EffectiveSorterDataDir(), cfg.SecretKey)
 	if err != nil {
 		log.Fatalf("open storage: %v", err)
 	}
@@ -36,7 +36,7 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("loom-sorter %s listening on %s (data=%s)", cfg.Version, cfg.ListenAddr, cfg.DataDir)
+		log.Printf("loom-sorter %s listening on %s (sorter_data=%s loom_data=%s)", cfg.Version, cfg.ListenAddr, cfg.EffectiveSorterDataDir(), cfg.EffectiveLoomDataDir())
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("http listen: %v", err)
 		}

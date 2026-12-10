@@ -38,6 +38,7 @@ type UnitFacts struct {
 	Locked         bool           `json:"locked,omitempty"`
 	Protected      bool           `json:"protected,omitempty"`
 	Pinned         bool           `json:"pinned,omitempty"`
+	FolderPolicy   string         `json:"folder_policy,omitempty"` // KEEP_WHOLE | UNPACK | STAGING
 	OCRSummary     string         `json:"ocr_summary,omitempty"`
 	MemberItemIDs  []string       `json:"member_item_ids,omitempty"`
 	SidecarItemIDs []string       `json:"sidecar_item_ids,omitempty"`
@@ -89,6 +90,14 @@ func Evaluate(rs *RuleSet, u UnitFacts) Decision {
 		dec.Tier = "guard"
 		dec.Action = "skip"
 		dec.Trace = []TraceEntry{{RuleID: "builtin:locked", Tier: "guard", Matched: true, Details: []string{"directory is locked (e.g. active offline target)"}}}
+		return dec
+	}
+	if u.FolderPolicy == "STAGING" {
+		dec.RuleID = "builtin:folder-staging"
+		dec.Tier = "guard"
+		dec.Action = "skip"
+		dec.ReviewRequired = true
+		dec.Trace = []TraceEntry{{RuleID: "builtin:folder-staging", Tier: "guard", Matched: true, Details: []string{"目录已标记为 STAGING 暂存，跳过整理"}}}
 		return dec
 	}
 	if u.Protected || u.Pinned {

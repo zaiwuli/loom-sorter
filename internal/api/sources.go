@@ -112,15 +112,8 @@ func (s *Server) handleStartOrResumeScan(w http.ResponseWriter, r *http.Request)
 	}
 	rs, _, _ := s.currentRuleSet()
 
-	// Pull Loom active_offline_cids to lock active download targets (H-05)
-	lockedRefs := map[string]bool{}
-	if body.Backend == "p115" {
-		if st, err := s.handoff.FetchLoomStatus(r.Context()); err == nil && st != nil {
-			for _, cid := range st.P115.ActiveOfflineCIDs {
-				lockedRefs[cid] = true
-			}
-		}
-	}
+	// Pull Loom active_offline_cids from both loombridge and handoff API to lock active download targets (H-05)
+	lockedRefs := s.activeLockedRefs(r.Context(), body.Backend)
 
 	job, snap, err := s.scanner.RunScan(r.Context(), be, rs, scanner.StartOptions{
 		SourceID:        body.SourceID,

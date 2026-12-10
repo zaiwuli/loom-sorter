@@ -65,8 +65,10 @@ func (s *Server) handlePreviewPlan(w http.ResponseWriter, r *http.Request) {
 	libIdx, _ := s.store.FindLibraryDuplicates(snap.Backend, libRoot)
 	analysis := analyzer.Analyze(snap, rs, analyzer.AnalyzeOptions{
 		LibraryIndex:   libIdx,
+		LockedDirRefs:  s.activeLockedRefs(r.Context(), snap.Backend),
 		PinnedKeys:     pinned,
 		CollectionKeys: colls,
+		FolderPolicies: s.folderPolicyMap(snap.Backend),
 	})
 	built := planner.BuildPlan(planner.BuildInput{
 		LineageID:      body.LineageID,
@@ -206,7 +208,11 @@ func (s *Server) handleOverridePlan(w http.ResponseWriter, r *http.Request) {
 	}
 	overrides, _ := s.store.ListOverrides(curPlan.LineageID)
 	libIdx, _ := s.store.FindLibraryDuplicates(snap.Backend, curPlan.LibraryRoot)
-	analysis := analyzer.Analyze(snap, rs, analyzer.AnalyzeOptions{LibraryIndex: libIdx})
+	analysis := analyzer.Analyze(snap, rs, analyzer.AnalyzeOptions{
+		LibraryIndex:   libIdx,
+		LockedDirRefs:  s.activeLockedRefs(r.Context(), snap.Backend),
+		FolderPolicies: s.folderPolicyMap(snap.Backend),
+	})
 	built := planner.BuildPlan(planner.BuildInput{
 		LineageID:      curPlan.LineageID,
 		Revision:       curPlan.Revision + 1,

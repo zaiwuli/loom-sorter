@@ -35,6 +35,15 @@ type StartOptions struct {
 
 // RunScan starts a new ScanJob (or resumes an existing truncated job if resumeJobID != "") and returns both ScanJob and Snapshot.
 func (sc *Scanner) RunScan(ctx context.Context, be adapter.Backend, rs *rules.RuleSet, opts StartOptions, resumeJobID string) (storage.ScanJob, storage.Snapshot, error) {
+	return sc.runScan(ctx, be, rs, opts, resumeJobID, true)
+}
+
+// ScanInMemory scans a directory purely in memory without persisting scan_jobs or snapshots to SQLite.
+func (sc *Scanner) ScanInMemory(ctx context.Context, be adapter.Backend, rs *rules.RuleSet, opts StartOptions) (storage.ScanJob, storage.Snapshot, error) {
+	return sc.runScan(ctx, be, rs, opts, "", false)
+}
+
+func (sc *Scanner) runScan(ctx context.Context, be adapter.Backend, rs *rules.RuleSet, opts StartOptions, resumeJobID string, persist bool) (storage.ScanJob, storage.Snapshot, error) {
 	now := id.NowUTC()
 	var job storage.ScanJob
 	var existingItems []storage.SnapshotItem
@@ -91,10 +100,12 @@ func (sc *Scanner) RunScan(ctx context.Context, be adapter.Backend, rs *rules.Ru
 		}
 	}
 
-	if err := sc.Store.SaveScanJob(job); err != nil {
-		return job, storage.Snapshot{}, err
+	if persist && sc.Store != nil {
+		if err := sc.Store.SaveScanJob(job); err != nil {
+			return job, storage.Snapshot{}, err
+		}
+		sc.publish("scan.started", job)
 	}
-	sc.publish("scan.started", job)
 
 	deadline := time.Now().Add(time.Duration(job.TimeBudgetSec) * time.Second)
 	dirsThisPass := 0
@@ -114,7 +125,9 @@ func (sc *Scanner) RunScan(ctx context.Context, be adapter.Backend, rs *rules.Ru
 			job.Status = "failed"
 			job.ErrorMsg = err.Error()
 			job.UpdatedAt = id.NowUTC()
-			_ = sc.Store.SaveScanJob(job)
+			if persist && sc.Store != nil {
+				_ = sc.Store.SaveScanJob(job)
+			}
 			return job, storage.Snapshot{}, err
 		}
 		if time.Now().After(deadline) {
@@ -151,8 +164,10 @@ func (sc *Scanner) RunScan(ctx context.Context, be adapter.Backend, rs *rules.Ru
 			job.Status = "failed"
 			job.ErrorMsg = err.Error()
 			job.UpdatedAt = id.NowUTC()
-			_ = sc.Store.SaveScanJob(job)
-			sc.publish("scan.failed", job)
+			if persist && sc.Store != nil {
+				_ = sc.Store.SaveScanJob(job)
+				sc.publish("scan.failed", job)
+			}
 			return job, storage.Snapshot{}, err
 		}
 
@@ -260,10 +275,6 @@ func (sc *Scanner) RunScan(ctx context.Context, be adapter.Backend, rs *rules.Ru
 		Items:       items,
 		CreatedAt:   id.NowUTC(),
 	}
-	if err := sc.Store.SaveSnapshot(snap); err != nil {
-		return job, snap, err
-	}
-
 	if complete {
 		job.Status = "completed"
 	} else {
@@ -271,10 +282,15 @@ func (sc *Scanner) RunScan(ctx context.Context, be adapter.Backend, rs *rules.Ru
 	}
 	job.SnapshotID = snap.ID
 	job.UpdatedAt = id.NowUTC()
-	if err := sc.Store.SaveScanJob(job); err != nil {
-		return job, snap, err
+	if persist && sc.Store != nil {
+		if err := sc.Store.SaveSnapshot(snap); err != nil {
+			return job, snap, err
+		}
+		if err := sc.Store.SaveScanJob(job); err != nil {
+			return job, snap, err
+		}
+		sc.publish("scan.finished", map[string]any{"job": job, "snapshot_id": snap.ID, "item_count": snap.ItemCount})
 	}
-	sc.publish("scan.finished", map[string]any{"job": job, "snapshot_id": snap.ID, "item_count": snap.ItemCount})
 	return job, snap, nil
 }
 

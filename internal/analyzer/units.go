@@ -36,6 +36,7 @@ type AnalyzeOptions struct {
 	LockedDirRefs  map[string]bool                      // e.g. active_offline_cids from Loom
 	PinnedKeys     map[string]bool
 	CollectionKeys map[string]bool
+	FolderPolicies map[string]string // folder_key (stable_key / fid / rel_path / path) -> KEEP_WHOLE | UNPACK | STAGING
 	OCRSummaries   map[string]string // item_id -> ocr_summary
 }
 
@@ -145,6 +146,29 @@ func Analyze(snap storage.Snapshot, rs *rules.RuleSet, opts AnalyzeOptions) Anal
 					res.Units = append(res.Units, u)
 				}
 				continue
+			}
+			// Rule 3.5: explicit persisted folder_policies package-boundary state machine (KEEP_WHOLE / UNPACK / STAGING)
+			if fp := lookupFolderPolicy(d, opts.FolderPolicies); fp != "" {
+				switch fp {
+				case storage.FolderPolicyStaging:
+					u := buildDirUnit(d, ancestorsOf(d.ParentItemID), rs, opts, "staging", false, false, false, false, allDesc)
+					u.FolderPolicy = storage.FolderPolicyStaging
+					res.Units = append(res.Units, u)
+					continue
+				case storage.FolderPolicyKeepWhole:
+					bKind := detectAtomicBundle(d.ItemID, childrenByParent, rs)
+					if bKind == "" {
+						bKind = "keep_whole"
+					}
+					u := buildDirUnit(d, ancestorsOf(d.ParentItemID), rs, opts, bKind, false, false, false, false, allDesc)
+					u.FolderPolicy = storage.FolderPolicyKeepWhole
+					res.Units = append(res.Units, u)
+					continue
+				case storage.FolderPolicyUnpack:
+					res.ShellDirs = append(res.ShellDirs, d)
+					resolveDir(d.ItemID, depth+1)
+					continue
+				}
 			}
 			// Rule 4: atomic bundles (BDMV / VIDEO_TS / pure gallery / photo_video_set)
 			if bKind := detectAtomicBundle(d.ItemID, childrenByParent, rs); bKind != "" {
@@ -466,6 +490,31 @@ func isSingleWrapperShell(children []storage.SnapshotItem) bool {
 		return false
 	}
 	return children[0].Kind == "dir"
+}
+
+func lookupFolderPolicy(d storage.SnapshotItem, policies map[string]string) string {
+	if len(policies) == 0 {
+		return ""
+	}
+	candidates := []string{
+		d.StableKey,
+		d.BackendRef.FID,
+		d.BackendRef.Path,
+		d.RelPath,
+	}
+	if d.BackendRef.FID != "" {
+		candidates = append(candidates, "p115:"+d.BackendRef.FID, "cid:"+d.BackendRef.FID)
+	}
+	for _, key := range candidates {
+		k := strings.TrimSpace(key)
+		if k == "" {
+			continue
+		}
+		if p, ok := policies[k]; ok && p != "" {
+			return strings.ToUpper(strings.TrimSpace(p))
+		}
+	}
+	return ""
 }
 
 func strconvInt64(v int64) string {

@@ -295,3 +295,21 @@ type EventLogEntry struct {
 	Message   string `json:"message"`
 	CreatedAt string `json:"created_at"`
 }
+
+const (
+	FolderPolicyKeepWhole = "KEEP_WHOLE"
+	FolderPolicyUnpack    = "UNPACK"
+	FolderPolicyStaging   = "STAGING"
+)
+
+// FolderPolicy persists a package-boundary decision for a specific directory.
+type FolderPolicy struct {
+	ID        string `json:"id"`
+	Backend   string `json:"backend"`    // local | p115
+	FolderKey string `json:"folder_key"` // stable_key / normalized path / p115:<cid>
+	Name      string `json:"name"`
+	RelPath   string `json:"rel_path"`
+	Policy    string `json:"policy"` // KEEP_WHOLE | UNPACK | STAGING
+	Note      string `json:"note,omitempty"`
+	UpdatedAt string `json:"updated_at"`
+}

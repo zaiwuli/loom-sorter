@@ -25,6 +25,44 @@ func (s *Server) handleGetRules(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+func (s *Server) handleRenderRules(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		RuleSet  *rules.RuleSet `json:"ruleset"`
+		BodyYAML string         `json:"body_yaml"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	var rs *rules.RuleSet
+	var yamlStr string
+	var err error
+	if body.RuleSet != nil {
+		yamlStr, err = body.RuleSet.MarshalYAML()
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "RULESET_MARSHAL_ERROR", err.Error())
+			return
+		}
+		rs, err = rules.ParseYAML(yamlStr)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "RULESET_INVALID", err.Error())
+			return
+		}
+	} else {
+		rs, err = rules.ParseYAML(body.BodyYAML)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "RULESET_INVALID", err.Error())
+			return
+		}
+		yamlStr, err = rs.MarshalYAML()
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "RULESET_MARSHAL_ERROR", err.Error())
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"body_yaml": yamlStr, "ruleset": rs})
+}
+
 func (s *Server) handleSaveRules(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		BodyYAML string         `json:"body_yaml"`
@@ -37,12 +75,12 @@ func (s *Server) handleSaveRules(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.TrimSpace(body.BodyYAML) == "" && body.RuleSet != nil {
-		marshaled, err := body.RuleSet.MarshalYAML()
+		yamlStr, err := body.RuleSet.MarshalYAML()
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, "RULESET_INVALID", err.Error())
+			writeErr(w, http.StatusBadRequest, "RULESET_MARSHAL_ERROR", err.Error())
 			return
 		}
-		body.BodyYAML = marshaled
+		body.BodyYAML = yamlStr
 	}
 	parsed, err := rules.ParseYAML(body.BodyYAML)
 	if err != nil {

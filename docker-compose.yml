@@ -22,6 +22,8 @@ services:
       # Optional OCR sidecar: http://sorter-ocr:8080
       - SORTER_OCR_URL=
     volumes:
+      # Share Loom's /data directory directly: Sorter isolates its own DB & secret.key into /data/sorter/
+      # and hot-syncs 115 Cookie, CIDs, local paths, circuit state & tasks read-only from /data/loom.db
       - ./data:/data
       # Share the same /media volume as Loom (or mount your NAS media library directly)
       - /path/to/media:/media
