@@ -230,18 +230,26 @@ func (s *Server) applyLoomBridgeState(br loombridge.State) {
 func (s *Server) reloadBackends() {
 	st := s.loadAppSettings()
 	allowed := []string{st.LocalMediaRoot}
-	if st.LocalLibraryRoot != "" && st.LocalLibraryRoot != st.LocalMediaRoot {
-		allowed = append(allowed, st.LocalLibraryRoot)
+	addAllowed := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		for _, cur := range allowed {
+			if cur == p {
+				return
+			}
+		}
+		allowed = append(allowed, p)
 	}
+	addAllowed(st.LocalLibraryRoot)
+	addAllowed(s.cfg.WorkDir)
 	var br loombridge.State
 	if s.bridge != nil {
 		br = s.bridge.State()
-		if br.LocalMediaRoot != "" {
-			allowed = append(allowed, br.LocalMediaRoot)
-		}
-		if br.LocalExtractOutput != "" {
-			allowed = append(allowed, br.LocalExtractOutput)
-		}
+		addAllowed(br.LocalMediaRoot)
+		addAllowed(br.LocalWorkDir)
+		addAllowed(br.LocalExtractOutput)
 	}
 	localBE := adapter.NewLocalBackend(allowed, s.store.DataDir())
 

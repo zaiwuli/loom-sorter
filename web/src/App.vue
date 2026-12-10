@@ -234,6 +234,7 @@ onUnmounted(() => {
           @toast="pushToast"
           @refresh-overview="loadOverview"
           @open-records="tab = 'records'"
+          @open-settings="tab = 'settings'"
         />
         <RulesView v-else-if="tab === 'rules'" @toast="pushToast" />
         <RecordsView v-else-if="tab === 'records'" ref="recordsRef" @toast="pushToast" @refresh-overview="loadOverview" />

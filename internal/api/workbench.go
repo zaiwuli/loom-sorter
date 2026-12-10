@@ -132,9 +132,9 @@ func (s *Server) quickRootsFor(backend string) []BrowseQuickRoot {
 		br := s.bridge.State()
 		if br.Available {
 			if backend == "p115" {
-				name := br.ExtractOutputName
-				if name == "" {
-					name = "Loom 解压输出"
+				name := "Loom 解压输出"
+				if br.ExtractOutputName != "" {
+					name = "Loom 解压: " + br.ExtractOutputName
 				}
 				add("loom_extract", name, br.ExtractOutputCID, "loom")
 				rootName := br.CloudRootName
@@ -149,16 +149,18 @@ func (s *Server) quickRootsFor(backend string) []BrowseQuickRoot {
 				add("loom_offline", offName, br.OfflineCID, "loom")
 				add("loom_archive", "原包留存", br.OriginalArchiveCID, "loom")
 			} else {
-				add("loom_local_extract", "Loom 本地解压输出", br.LocalExtractOutput, "loom")
-				add("loom_local_media", "Loom 媒体根目录", br.LocalMediaRoot, "loom")
+				add("loom_local_extract", "Loom 解压输出", br.LocalExtractOutput, "loom")
+				add("loom_local_work", "Loom 工作目录", br.LocalWorkDir, "loom")
+				add("loom_local_media", "Loom 媒体目录", br.LocalMediaRoot, "loom")
 			}
 		}
 	}
 	if backend == "p115" {
-		add("sorter_lib", "媒体库根 CID", st.P115LibraryRootCID, "sorter")
-		add("p115_zero", "网盘根 (0)", "0", "sorter")
+		add("sorter_lib", "媒体库根目录", st.P115LibraryRootCID, "sorter")
+		add("p115_zero", "网盘根目录 (0)", "0", "sorter")
 	} else {
-		add("sorter_media", "本地媒体根", st.LocalMediaRoot, "sorter")
+		add("sorter_work", "工作目录", s.cfg.WorkDir, "sorter")
+		add("sorter_media", "本地媒体目录", st.LocalMediaRoot, "sorter")
 		add("sorter_lib", "本地媒体库", st.LocalLibraryRoot, "sorter")
 	}
 	return roots
@@ -686,9 +688,25 @@ func (s *Server) buildLivePlan(ctx context.Context, snap storage.Snapshot, libra
 	libRoot := strings.TrimSpace(libraryRoot)
 	if libRoot == "" {
 		if snap.Backend == "p115" {
-			libRoot = appSt.P115LibraryRootCID
+			libRoot = strings.TrimSpace(appSt.P115LibraryRootCID)
+			if (libRoot == "" || libRoot == "0") && s.bridge != nil {
+				if br := s.bridge.State(); br.Available && strings.TrimSpace(br.CloudRootCID) != "" {
+					libRoot = strings.TrimSpace(br.CloudRootCID)
+				}
+			}
+			if libRoot == "" {
+				libRoot = "0"
+			}
 		} else {
-			libRoot = appSt.LocalLibraryRoot
+			libRoot = strings.TrimSpace(appSt.LocalLibraryRoot)
+			if libRoot == "" && s.bridge != nil {
+				if br := s.bridge.State(); br.Available && strings.TrimSpace(br.LocalMediaRoot) != "" {
+					libRoot = strings.TrimSpace(br.LocalMediaRoot)
+				}
+			}
+			if libRoot == "" {
+				libRoot = appSt.LocalMediaRoot
+			}
 		}
 	}
 	pinned := map[string]bool{}
