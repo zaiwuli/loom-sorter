@@ -40,9 +40,12 @@ func (s *Server) handlePreviewPlan(w http.ResponseWriter, r *http.Request) {
 	appSt := s.loadAppSettings()
 	libRoot := strings.TrimSpace(body.LibraryRoot)
 	if libRoot == "" {
-		if snap.Backend == "p115" {
+		switch snap.Backend {
+		case "p115":
 			libRoot = appSt.P115LibraryRootCID
-		} else {
+		case "cd2":
+			libRoot = s.loadCD2Settings().LibraryRoot
+		default:
 			libRoot = appSt.LocalLibraryRoot
 		}
 	}
@@ -111,9 +114,12 @@ func (s *Server) handleFoldDateDirsPlan(w http.ResponseWriter, r *http.Request) 
 	appSt := s.loadAppSettings()
 	libRoot := strings.TrimSpace(body.LibraryRoot)
 	if libRoot == "" {
-		if snap.Backend == "p115" {
+		switch snap.Backend {
+		case "p115":
 			libRoot = appSt.P115LibraryRootCID
-		} else {
+		case "cd2":
+			libRoot = s.loadCD2Settings().LibraryRoot
+		default:
 			libRoot = appSt.LocalLibraryRoot
 		}
 	}

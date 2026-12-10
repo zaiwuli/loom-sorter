@@ -142,9 +142,12 @@ func (s *Server) handleBuildPurgePlan(w http.ResponseWriter, r *http.Request) {
 	}
 	st := s.loadAppSettings()
 	if body.LibraryRoot == "" {
-		if body.Backend == "p115" {
+		switch body.Backend {
+		case "p115":
 			body.LibraryRoot = st.P115LibraryRootCID
-		} else {
+		case "cd2":
+			body.LibraryRoot = s.loadCD2Settings().LibraryRoot
+		default:
 			body.LibraryRoot = st.LocalLibraryRoot
 		}
 	}

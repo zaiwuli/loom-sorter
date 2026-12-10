@@ -34,6 +34,8 @@ func (s *Server) handleExportSnapshot(w http.ResponseWriter, r *http.Request) {
 	libRoot := appSt.LocalLibraryRoot
 	if snap.Backend == "p115" {
 		libRoot = appSt.P115LibraryRootCID
+	} else if snap.Backend == "cd2" {
+		libRoot = s.loadCD2Settings().LibraryRoot
 	}
 	libIdx, _ := s.store.FindLibraryDuplicates(snap.Backend, libRoot)
 	analysis := analyzer.Analyze(snap, rs, analyzer.AnalyzeOptions{LibraryIndex: libIdx})
@@ -99,6 +101,8 @@ func (s *Server) handleImportProposal(w http.ResponseWriter, r *http.Request) {
 	libRoot := appSt.LocalLibraryRoot
 	if snap.Backend == "p115" {
 		libRoot = appSt.P115LibraryRootCID
+	} else if snap.Backend == "cd2" {
+		libRoot = s.loadCD2Settings().LibraryRoot
 	}
 	res, err := external.ImportProposal(raw, snap, libRoot)
 	if err != nil {
@@ -237,6 +241,8 @@ func (s *Server) handleGitPullPlan(w http.ResponseWriter, r *http.Request) {
 	libRoot := appSt.LocalLibraryRoot
 	if snap.Backend == "p115" {
 		libRoot = appSt.P115LibraryRootCID
+	} else if snap.Backend == "cd2" {
+		libRoot = s.loadCD2Settings().LibraryRoot
 	}
 	res, err := external.ImportProposal(raw, snap, libRoot)
 	if err != nil {

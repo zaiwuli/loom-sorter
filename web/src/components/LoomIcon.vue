@@ -23,18 +23,25 @@ defineProps({
       <rect x="3" y="3" width="18" height="18" rx="5" />
       <path d="M8 7v10M16 7v10M7 9h10M7 15h10" />
     </template>
+    <!-- Plugin Hub / Grid -->
+    <template v-else-if="name === 'grid' || name === 'plugins'">
+      <rect x="3" y="3" width="7" height="7" rx="1.5" />
+      <rect x="14" y="3" width="7" height="7" rx="1.5" />
+      <rect x="3" y="14" width="7" height="7" rx="1.5" />
+      <rect x="14" y="14" width="7" height="7" rx="1.5" />
+    </template>
     <!-- Workbench -->
     <template v-else-if="name === 'workbench'">
       <rect x="3" y="4" width="18" height="16" rx="2" />
       <path d="M10 4v16M3 10h7" />
     </template>
-    <!-- Rules -->
-    <template v-else-if="name === 'rules'">
+    <!-- Rules / Sliders -->
+    <template v-else-if="name === 'rules' || name === 'sliders'">
       <path d="M4 6h16M4 12h10M4 18h14" />
       <circle cx="17" cy="12" r="2" />
     </template>
-    <!-- Records & Trash -->
-    <template v-else-if="name === 'records'">
+    <!-- Records / History -->
+    <template v-else-if="name === 'records' || name === 'history'">
       <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
       <path d="M3 3v5h5" />
       <path d="M12 7v5l3 2" />
@@ -52,6 +59,54 @@ defineProps({
     <template v-else-if="name === 'file'">
       <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
       <path d="M14 3v5h5" />
+    </template>
+    <!-- File Tree -->
+    <template v-else-if="name === 'tree'">
+      <path d="M6 3v12" />
+      <path d="M6 9h6" />
+      <path d="M6 15h6" />
+      <rect x="12" y="6" width="8" height="5" rx="1" />
+      <rect x="12" y="13" width="8" height="5" rx="1" />
+    </template>
+    <!-- Calendar -->
+    <template v-else-if="name === 'calendar'">
+      <rect x="3" y="4" width="18" height="17" rx="2" />
+      <path d="M16 2v4M8 2v4M3 10h18" />
+    </template>
+    <!-- Server / CD2 gRPC -->
+    <template v-else-if="name === 'server'">
+      <rect x="3" y="4" width="18" height="6" rx="1.5" />
+      <rect x="3" y="14" width="18" height="6" rx="1.5" />
+      <path d="M7 7h.01M7 17h.01" />
+    </template>
+    <!-- Shield / Anti-Risk -->
+    <template v-else-if="name === 'shield'">
+      <path d="M12 2l7 4v6c0 5-3.5 8.5-7 10-3.5-1.5-7-5-7-10V6l7-4z" />
+      <path d="M9 12l2 2 4-4" />
+    </template>
+    <!-- Eye / Preview -->
+    <template v-else-if="name === 'eye'">
+      <path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6z" />
+      <circle cx="12" cy="12" r="2.5" />
+    </template>
+    <!-- Search -->
+    <template v-else-if="name === 'search'">
+      <circle cx="11" cy="11" r="7" />
+      <path d="M21 21l-4.35-4.35" />
+    </template>
+    <!-- Check -->
+    <template v-else-if="name === 'check'">
+      <path d="M20 6L9 17l-5-5" />
+    </template>
+    <!-- Alert -->
+    <template v-else-if="name === 'alert'">
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 8v4M12 16h.01" />
+    </template>
+    <!-- Upload -->
+    <template v-else-if="name === 'upload'">
+      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+      <path d="M17 8l-5-5-5 5M12 3v12" />
     </template>
     <!-- Refresh -->
     <template v-else-if="name === 'refresh'">
@@ -79,9 +134,20 @@ defineProps({
     <template v-else-if="name === 'chevron-down'">
       <path d="M6 9l6 6 6-6" />
     </template>
-    <!-- Arrow Up -->
+    <!-- Arrow Up / Left / Right -->
     <template v-else-if="name === 'arrow-up'">
       <path d="M12 19V5M5 12l7-7 7 7" />
+    </template>
+    <template v-else-if="name === 'arrow-left'">
+      <path d="M19 12H5M12 19l-7-7 7-7" />
+    </template>
+    <template v-else-if="name === 'arrow-right'">
+      <path d="M5 12h14M12 5l7 7-7 7" />
+    </template>
+    <!-- Edit / Pencil -->
+    <template v-else-if="name === 'edit'">
+      <path d="M12 20h9" />
+      <path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z" />
     </template>
     <!-- Lock -->
     <template v-else-if="name === 'lock'">
@@ -97,11 +163,11 @@ defineProps({
     <template v-else-if="name === 'trash'">
       <path d="M3 6h18M8 6V4h8v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
     </template>
-    <!-- Plus / Close -->
+    <!-- Plus / Close / X -->
     <template v-else-if="name === 'plus'">
       <path d="M12 5v14M5 12h14" />
     </template>
-    <template v-else-if="name === 'close'">
+    <template v-else-if="name === 'close' || name === 'x'">
       <path d="M18 6L6 18M6 6l12 12" />
     </template>
     <!-- Cloud / HardDrive -->

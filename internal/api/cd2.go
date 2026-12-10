@@ -1,0 +1,544 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"path"
+	"strings"
+	"time"
+
+	"github.com/zaiwuli/loom-sorter/internal/adapter"
+	"github.com/zaiwuli/loom-sorter/internal/cd2"
+	"github.com/zaiwuli/loom-sorter/internal/external"
+	"github.com/zaiwuli/loom-sorter/internal/loombridge"
+	"github.com/zaiwuli/loom-sorter/internal/storage"
+)
+
+// CD2Settings stores CloudDrive2 gRPC connection settings in kv_settings.
+// Secrets are AES-256-GCM sealed and never echoed back to clients.
+type CD2Settings struct {
+	Enabled         bool   `json:"enabled"`
+	Address         string `json:"address"`
+	Username        string `json:"username"`
+	PasswordSealed  string `json:"password_sealed,omitempty"`
+	APITokenSealed  string `json:"api_token_sealed,omitempty"`
+	RootPath        string `json:"root_path"`
+	LibraryRoot     string `json:"library_root"`
+	P115MountPrefix string `json:"p115_mount_prefix"`
+	LoomExtractPath string `json:"loom_extract_path,omitempty"`
+	LoomOfflinePath string `json:"loom_offline_path,omitempty"`
+	MinIntervalMs   int    `json:"min_interval_ms"`
+}
+
+// PluginState holds persistent toggle and per-plugin config for MoviePilot-style plugin cards.
+type PluginState struct {
+	Enabled bool           `json:"enabled"`
+	Config  map[string]any `json:"config,omitempty"`
+}
+
+func defaultPluginStates() map[string]PluginState {
+	return map[string]PluginState{
+		"dir_sorter":   {Enabled: true, Config: map[string]any{"default_backend": "auto", "max_dirs": 80, "max_items": 1500}},
+		"loom_bridge":  {Enabled: true, Config: map[string]any{"auto_filter_pending": true}},
+		"tree_offline": {Enabled: true, Config: map[string]any{"default_root_ref": "0"}},
+		"date_folder":  {Enabled: true, Config: map[string]any{"recent_days": 30}},
+		"rules_engine": {Enabled: true},
+		"cd2_conn":     {Enabled: false},
+		"p115_conn":    {Enabled: true},
+		"local_ext":    {Enabled: true},
+	}
+}
+
+func (s *Server) loadCD2Settings() CD2Settings {
+	st := CD2Settings{
+		RootPath:        "/115",
+		LibraryRoot:     "/115",
+		P115MountPrefix: "/115",
+		MinIntervalMs:   350,
+	}
+	_, _ = s.store.GetJSON("cd2_settings", &st)
+	if strings.TrimSpace(st.RootPath) == "" {
+		st.RootPath = "/"
+	}
+	st.RootPath = adapter.CleanCD2Path(st.RootPath)
+	if strings.TrimSpace(st.LibraryRoot) == "" {
+		st.LibraryRoot = st.RootPath
+	}
+	st.LibraryRoot = adapter.CleanCD2Path(st.LibraryRoot)
+	if strings.TrimSpace(st.P115MountPrefix) == "" {
+		st.P115MountPrefix = st.RootPath
+	}
+	st.P115MountPrefix = adapter.CleanCD2Path(st.P115MountPrefix)
+	if strings.TrimSpace(st.LoomExtractPath) != "" {
+		st.LoomExtractPath = adapter.CleanCD2Path(st.LoomExtractPath)
+	}
+	if strings.TrimSpace(st.LoomOfflinePath) != "" {
+		st.LoomOfflinePath = adapter.CleanCD2Path(st.LoomOfflinePath)
+	}
+	if st.MinIntervalMs < 50 {
+		st.MinIntervalMs = 350
+	}
+	return st
+}
+
+func (s *Server) loadPluginStates() map[string]PluginState {
+	out := defaultPluginStates()
+	var saved map[string]PluginState
+	if ok, _ := s.store.GetJSON("plugin_settings", &saved); ok && len(saved) > 0 {
+		for k, v := range saved {
+			if def, exists := out[k]; exists {
+				merged := PluginState{Enabled: v.Enabled, Config: map[string]any{}}
+				for ck, cv := range def.Config {
+					merged.Config[ck] = cv
+				}
+				for ck, cv := range v.Config {
+					merged.Config[ck] = cv
+				}
+				out[k] = merged
+			} else {
+				out[k] = v
+			}
+		}
+	}
+	// Reflect actual CD2 enabled state onto cd2_conn plugin card
+	cd2St := s.loadCD2Settings()
+	if ps, ok := out["cd2_conn"]; ok {
+		ps.Enabled = cd2St.Enabled && strings.TrimSpace(cd2St.Address) != ""
+		out["cd2_conn"] = ps
+	}
+	return out
+}
+
+func (s *Server) handleGetPlugins(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"plugins": s.loadPluginStates(),
+	})
+}
+
+func (s *Server) handleSavePlugin(w http.ResponseWriter, r *http.Request) {
+	pluginID := strings.TrimSpace(r.PathValue("id"))
+	if pluginID == "" {
+		writeErr(w, http.StatusBadRequest, "PLUGIN_ID_REQUIRED", "缺少插件 ID")
+		return
+	}
+	var body struct {
+		Enabled *bool          `json:"enabled"`
+		Config  map[string]any `json:"config"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	states := s.loadPluginStates()
+	cur := states[pluginID]
+	if body.Enabled != nil {
+		cur.Enabled = *body.Enabled
+	}
+	if body.Config != nil {
+		if cur.Config == nil {
+			cur.Config = map[string]any{}
+		}
+		for k, v := range body.Config {
+			cur.Config[k] = v
+		}
+	}
+	states[pluginID] = cur
+	if err := s.store.SetJSON("plugin_settings", states); err != nil {
+		writeErr(w, http.StatusInternalServerError, "DB_ERROR", err.Error())
+		return
+	}
+	// Sync cd2_conn toggle directly to CD2Settings.Enabled
+	if pluginID == "cd2_conn" && body.Enabled != nil {
+		cd2St := s.loadCD2Settings()
+		cd2St.Enabled = *body.Enabled
+		_ = s.store.SetJSON("cd2_settings", cd2St)
+		s.reloadBackends()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": pluginID, "state": cur, "plugins": states})
+}
+
+// handleTestCD2 tests a CloudDrive2 gRPC connection without mutating saved settings.
+func (s *Server) handleTestCD2(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Address       string `json:"address"`
+		Username      string `json:"username"`
+		Password      string `json:"password"`
+		APIToken      string `json:"api_token"`
+		RootPath      string `json:"root_path"`
+		MinIntervalMs int    `json:"min_interval_ms"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+
+	saved := s.loadCD2Settings()
+	addr := strings.TrimSpace(body.Address)
+	if addr == "" {
+		addr = saved.Address
+	}
+	if addr == "" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":    false,
+			"error": "请先填写 CloudDrive2 gRPC 地址（例如 http://192.168.1.10:19798）",
+		})
+		return
+	}
+	user := strings.TrimSpace(body.Username)
+	if user == "" && body.Address == "" {
+		user = saved.Username
+	}
+	pass := body.Password
+	if pass == "" && saved.PasswordSealed != "" {
+		pass, _ = s.store.Unseal(saved.PasswordSealed)
+	}
+	tok := strings.TrimSpace(body.APIToken)
+	if tok == "" && saved.APITokenSealed != "" && body.Password == "" {
+		tok, _ = s.store.Unseal(saved.APITokenSealed)
+	}
+	rootPath := strings.TrimSpace(body.RootPath)
+	if rootPath == "" {
+		rootPath = saved.RootPath
+	}
+	rootPath = adapter.CleanCD2Path(rootPath)
+
+	cli, err := cd2.NewClient(cd2.Config{
+		Address:       addr,
+		Username:      user,
+		Password:      pass,
+		APIToken:      tok,
+		MinIntervalMs: body.MinIntervalMs,
+	})
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	defer cli.Close()
+
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+
+	info, err := cli.GetSystemInfo(ctx)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	files, listErr := cli.GetSubFiles(ctx, rootPath, false)
+	if listErr != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":           false,
+			"is_login":     info.IsLogin,
+			"user_name":    info.UserName,
+			"system_ready": info.SystemReady,
+			"root_path":    rootPath,
+			"error":        listErr.Error(),
+		})
+		return
+	}
+	sampleDirs := make([]string, 0, 8)
+	for _, f := range files {
+		if (f.IsDirectory || f.FileType == 0) && len(sampleDirs) < 8 {
+			sampleDirs = append(sampleDirs, f.Name)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"is_login":     info.IsLogin,
+		"user_name":    info.UserName,
+		"system_ready": info.SystemReady,
+		"root_path":    rootPath,
+		"entry_count":  len(files),
+		"sample_dirs":  sampleDirs,
+	})
+}
+
+// handlePreviewTextTree parses an exported 115 directory tree text and immediately runs
+// zero-request rule evaluation + target tree aggregation for offline preview.
+func (s *Server) handlePreviewTextTree(w http.ResponseWriter, r *http.Request) {
+	var rawTree []byte
+	rootRef := strings.TrimSpace(r.URL.Query().Get("root_ref"))
+	libraryRoot := strings.TrimSpace(r.URL.Query().Get("library_root"))
+	var overrides []storage.PlanOverride
+
+	if strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "application/json") {
+		var body struct {
+			TreeText    string                 `json:"tree_text"`
+			RootRef     string                 `json:"root_ref"`
+			LibraryRoot string                 `json:"library_root"`
+			Overrides   []storage.PlanOverride `json:"overrides"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024*1024)).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+			return
+		}
+		rawTree = []byte(body.TreeText)
+		if strings.TrimSpace(body.RootRef) != "" {
+			rootRef = strings.TrimSpace(body.RootRef)
+		}
+		if strings.TrimSpace(body.LibraryRoot) != "" {
+			libraryRoot = strings.TrimSpace(body.LibraryRoot)
+		}
+		overrides = body.Overrides
+	} else {
+		var err error
+		rawTree, err = io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "READ_ERROR", err.Error())
+			return
+		}
+	}
+	if len(strings.TrimSpace(string(rawTree))) == 0 {
+		writeErr(w, http.StatusBadRequest, "TREE_TEXT_REQUIRED", "请粘贴或上传 115 导出的目录树文本")
+		return
+	}
+	if rootRef == "" {
+		rootRef = "0"
+	}
+	rs, _, _ := s.currentRuleSet()
+	snap, err := external.Parse115ExportTextTree(rawTree, rootRef, rs)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "TEXT_TREE_PARSE_ERROR", err.Error())
+		return
+	}
+	if err := s.store.SaveSnapshot(snap); err != nil {
+		writeErr(w, http.StatusInternalServerError, "DB_ERROR", err.Error())
+		return
+	}
+	built, autoSafe, autoReason, err := s.buildLivePlan(r.Context(), snap, libraryRoot, overrides)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "PREVIEW_BUILD_ERROR", err.Error())
+		return
+	}
+	tree := buildTargetTree(built.Decisions, built.Plan.Conflicts)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"snapshot_id":      snap.ID,
+		"item_count":       snap.ItemCount,
+		"library_root":     built.Plan.LibraryRoot,
+		"plan":             built.Plan,
+		"decisions":        built.Decisions,
+		"target_tree":      tree,
+		"auto_safe":        autoSafe,
+		"auto_safe_reason": autoReason,
+	})
+}
+
+func (s *Server) loadCIDPathCache() map[string]string {
+	m := map[string]string{}
+	_, _ = s.store.GetJSON("cd2_cid_path_cache", &m)
+	return m
+}
+
+func (s *Server) saveCIDPathCacheEntry(cid, cd2Path string) {
+	cid = strings.TrimSpace(cid)
+	cd2Path = adapter.CleanCD2Path(cd2Path)
+	if cid == "" || cid == "0" || cd2Path == "" {
+		return
+	}
+	m := s.loadCIDPathCache()
+	m[cid] = cd2Path
+	_ = s.store.SetJSON("cd2_cid_path_cache", m)
+}
+
+// resolveLoomTaskCD2Static maps a Loom cloud task to a CD2 path with ZERO remote API calls,
+// using cached CID->path mappings, configured paths, and auto-borrowed Loom folder names.
+func (s *Server) resolveLoomTaskCD2Static(t loombridge.LoomTask, br loombridge.State, cd2St CD2Settings, cidCache map[string]string) (cd2Path string, exact bool) {
+	if t.ResolvedBackend == "local" {
+		return "", false
+	}
+	cid := strings.TrimSpace(t.TargetCID)
+	if cid == "" || cid == "0" {
+		cid = strings.TrimSpace(t.ResolvedRef)
+	}
+	if cid != "" && cid != "0" {
+		if cached, ok := cidCache[cid]; ok && cached != "" {
+			return cached, true
+		}
+		if cid == br.ExtractOutputCID {
+			if cd2St.LoomExtractPath != "" {
+				return cd2St.LoomExtractPath, true
+			}
+			if guessed := guessLoomCD2Subdir(cd2St.P115MountPrefix, br.CloudRootName, br.ExtractOutputName); guessed != "" {
+				return guessed, true
+			}
+		}
+		if cid == br.OfflineCID {
+			if cd2St.LoomOfflinePath != "" {
+				return cd2St.LoomOfflinePath, true
+			}
+			if guessed := guessLoomCD2Subdir(cd2St.P115MountPrefix, br.CloudRootName, br.OfflineName); guessed != "" {
+				return guessed, true
+			}
+		}
+		if cid == br.CloudRootCID && br.CloudRootName != "" {
+			return adapter.CleanCD2Path(path.Join(cd2St.P115MountPrefix, br.CloudRootName)), true
+		}
+	}
+	if t.Kind == "extract" {
+		if cd2St.LoomExtractPath != "" {
+			return cd2St.LoomExtractPath, false
+		}
+		if guessed := guessLoomCD2Subdir(cd2St.P115MountPrefix, br.CloudRootName, br.ExtractOutputName); guessed != "" {
+			return guessed, false
+		}
+	}
+	if t.Kind != "extract" {
+		if cd2St.LoomOfflinePath != "" {
+			return cd2St.LoomOfflinePath, false
+		}
+		if guessed := guessLoomCD2Subdir(cd2St.P115MountPrefix, br.CloudRootName, br.OfflineName); guessed != "" {
+			return guessed, false
+		}
+	}
+	return "", false
+}
+
+func guessLoomCD2Subdir(mountPrefix, cloudRootName, subName string) string {
+	subName = strings.TrimSpace(subName)
+	if subName == "" {
+		return ""
+	}
+	parts := []string{mountPrefix}
+	if rn := strings.TrimSpace(cloudRootName); rn != "" && !strings.EqualFold(rn, subName) {
+		parts = append(parts, rn)
+	}
+	parts = append(parts, subName)
+	return adapter.CleanCD2Path(path.Join(parts...))
+}
+
+// handleResolveLoomTaskCD2 resolves a Loom task's cloud target to an exact CD2 path ON DEMAND (only when user clicks).
+// Strategy:
+//  1. Zero-request cache or direct path mapping.
+//  2. If 115 is connected and task has a numeric CID, issue 1 lightweight breadcrumb lookup and cache CID->CD2 path permanently.
+//  3. Pure CD2 cache fallback (0 115 calls): check CD2 extract/offline folder cache for a subfolder matching the task title.
+func (s *Server) handleResolveLoomTaskCD2(w http.ResponseWriter, r *http.Request) {
+	taskID := strings.TrimSpace(r.PathValue("id"))
+	if taskID == "" {
+		writeErr(w, http.StatusBadRequest, "TASK_ID_REQUIRED", "缺少任务 ID")
+		return
+	}
+	if s.bridge == nil {
+		writeErr(w, http.StatusBadRequest, "LOOM_BRIDGE_UNAVAILABLE", "未检测到 Loom 桥接")
+		return
+	}
+	br, _ := s.bridge.SyncIfChanged(r.Context())
+	var task *loombridge.LoomTask
+	for i := range br.AllTasks {
+		if fmt.Sprintf("%d", br.AllTasks[i].ID) == taskID {
+			cp := br.AllTasks[i]
+			task = &cp
+			break
+		}
+	}
+	if task == nil {
+		writeErr(w, http.StatusNotFound, "TASK_NOT_FOUND", "未找到该 Loom 任务")
+		return
+	}
+	if task.ResolvedBackend == "local" && task.ResolvedRef != "" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"backend": "local",
+			"ref":     task.ResolvedRef,
+			"exact":   true,
+			"source":  "local_path",
+		})
+		return
+	}
+
+	s.mu.RLock()
+	cd2BE := s.cd2BE
+	p115BE := s.p115BE
+	s.mu.RUnlock()
+	if cd2BE == nil {
+		// Fall back to p115 direct if CD2 is not connected
+		writeJSON(w, http.StatusOK, map[string]any{
+			"backend": "p115",
+			"ref":     task.ResolvedRef,
+			"exact":   task.ResolvedRef != "",
+			"source":  "p115_fallback",
+		})
+		return
+	}
+
+	cd2St := s.loadCD2Settings()
+	cidCache := s.loadCIDPathCache()
+
+	// Tier 1: static mapping / SQLite CID->path cache (0 requests)
+	if p, exact := s.resolveLoomTaskCD2Static(*task, br, cd2St, cidCache); exact && p != "" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"backend": "cd2",
+			"ref":     p,
+			"exact":   true,
+			"source":  "cd2_cache_map",
+		})
+		return
+	}
+
+	// Tier 2: 1 lightweight 115 breadcrumb lookup -> map onto P115MountPrefix & cache permanently
+	cid := strings.TrimSpace(task.TargetCID)
+	if cid == "" || cid == "0" {
+		cid = strings.TrimSpace(task.ResolvedRef)
+	}
+	if p115BE != nil && cid != "" && cid != "0" {
+		_, rawBC, err := p115BE.ListDirWithBreadcrumbs(r.Context(), storage.BackendRef{FID: cid})
+		if err == nil && len(rawBC) > 0 {
+			segs := []string{cd2St.P115MountPrefix}
+			for _, seg := range rawBC {
+				if seg.CID == "0" || strings.TrimSpace(seg.Name) == "" {
+					continue
+				}
+				segs = append(segs, strings.TrimSpace(seg.Name))
+			}
+			mapped := adapter.CleanCD2Path(path.Join(segs...))
+			s.saveCIDPathCacheEntry(cid, mapped)
+			writeJSON(w, http.StatusOK, map[string]any{
+				"backend": "cd2",
+				"ref":     mapped,
+				"exact":   true,
+				"source":  "p115_breadcrumb_cached",
+			})
+			return
+		}
+	}
+
+	// Tier 3: Pure CD2 cache search (0 115 calls!) inside extract/offline/root folder
+	baseDir := cd2St.RootPath
+	if task.Kind == "extract" && cd2St.LoomExtractPath != "" {
+		baseDir = cd2St.LoomExtractPath
+	} else if task.Kind != "extract" && cd2St.LoomOfflinePath != "" {
+		baseDir = cd2St.LoomOfflinePath
+	}
+	titleNorm := strings.ToLower(strings.TrimSpace(task.Title))
+	// Strip common archive extension from extract task title for folder matching
+	for _, ext := range []string{".zip", ".rar", ".7z", ".tar.gz", ".tgz", ".tar"} {
+		titleNorm = strings.TrimSuffix(titleNorm, ext)
+	}
+	if titleNorm != "" {
+		if entries, err := cd2BE.ListDir(r.Context(), storage.BackendRef{Path: baseDir}); err == nil {
+			for _, e := range entries {
+				if e.Kind != "dir" {
+					continue
+				}
+				eNorm := strings.ToLower(strings.TrimSpace(e.Name))
+				if eNorm == titleNorm || strings.Contains(eNorm, titleNorm) || strings.Contains(titleNorm, eNorm) {
+					if cid != "" && cid != "0" {
+						s.saveCIDPathCacheEntry(cid, e.BackendRef.Path)
+					}
+					writeJSON(w, http.StatusOK, map[string]any{
+						"backend": "cd2",
+						"ref":     e.BackendRef.Path,
+						"exact":   true,
+						"source":  "cd2_title_match",
+					})
+					return
+				}
+			}
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"backend": "cd2",
+		"ref":     baseDir,
+		"exact":   false,
+		"source":  "cd2_parent_dir",
+		"hint":    "未精确匹配到任务子目录，已定位到 CD2 对应上级目录，请在列表中点击进入",
+	})
+}

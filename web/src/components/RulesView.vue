@@ -1,33 +1,33 @@
 <script setup>
-import { ref, onMounted } from 'vue'
-import { api, fmtTime } from '../api'
+import { ref, computed, onMounted } from 'vue'
+import { api } from '../api'
 import LoomIcon from './LoomIcon.vue'
 
 const emit = defineEmits(['toast'])
 
-const mode = ref('visual') // visual | yaml
-const yamlBody = ref('')
 const formModel = ref(null)
-const currentVer = ref(1)
-const versions = ref([])
-const patches = ref([])
-const summary = ref('')
+const previousVer = ref(0)
 const saving = ref(false)
-const syncingMode = ref(false)
-
-const sampleName = ref('[email protected]@ [https://promo.vip/](https://promo.vip/) 新片推荐 2024-05-01 酒店测试作品.mp4')
-const sampleParent = ref('')
-const sampleSize = ref(250000000)
-const testResult = ref(null)
-const impactResult = ref(null)
-
-const TIERS = ['guard', 'junk', 'quarantine', 'explicit', 'pattern', 'fallback']
-const ACTIONS = ['move', 'rename', 'group_series', 'flatten_shell', 'skip', 'quarantine', 'trash']
-
 const protectedDirsText = ref('')
-const strongTagsText = ref('')
 
-function hydrateVisualFromRuleset(rs) {
+const sampleName = ref('2026-05-01 酒店测试作品.mp4')
+const testResult = ref(null)
+
+const ACTION_CN = {
+  move: '移动到分类目录',
+  rename: '仅重命名',
+  group_series: '按系列归类',
+  flatten_shell: '展开外壳目录',
+  skip: '保持在原位不动',
+  quarantine: '移入待核对区',
+  trash: '清理到回收站（保留30天）'
+}
+
+function isComplexRule(r) {
+  return !!(r.match && ((r.match.all && r.match.all.length) || (r.match.any && r.match.any.length) || (r.match.none && r.match.none.length)))
+}
+
+function hydrateFromRuleset(rs) {
   if (!rs) return
   const clone = JSON.parse(JSON.stringify(rs))
   clone.defaults = clone.defaults || {}
@@ -43,13 +43,11 @@ function hydrateVisualFromRuleset(rs) {
   }))
   formModel.value = clone
   protectedDirsText.value = (clone.protected_dirs || []).join(', ')
-  strongTagsText.value = (clone.strong_scene_tags || []).join(', ')
 }
 
-function buildRulesetPayloadFromVisual() {
+function buildRulesetPayload() {
   const rs = JSON.parse(JSON.stringify(formModel.value))
   rs.protected_dirs = protectedDirsText.value.split(/[,，\n]+/).map((s) => s.trim()).filter(Boolean)
-  rs.strong_scene_tags = strongTagsText.value.split(/[,，\n]+/).map((s) => s.trim()).filter(Boolean)
   rs.rules = (rs.rules || []).map((r) => {
     const out = {
       id: r.id,
@@ -68,20 +66,23 @@ function buildRulesetPayloadFromVisual() {
     if (r.scope) out.scope = r.scope
     if (r.unless && r.unless.length) out.unless = r.unless
 
-    // Preserve complex nested match (all/any/none) unless user edited simple match fields
-    const hasComplex = r.match && ((r.match.all && r.match.all.length) || (r.match.any && r.match.any.length) || (r.match.none && r.match.none.length))
-    if (hasComplex) {
+    if (isComplexRule(r)) {
       out.match = r.match
     } else {
       const m = { ...(r.match || {}) }
       const contains = (r._nameContainsText || '').split(/[,，]+/).map((s) => s.trim()).filter(Boolean)
       const exts = (r._extInText || '').split(/[,，]+/).map((s) => s.trim()).filter(Boolean)
       const mts = (r._mediaTypeText || '').split(/[,，]+/).map((s) => s.trim()).filter(Boolean)
-      if (contains.length) m.name_contains_any = contains; else delete m.name_contains_any
-      if (exts.length) m.ext_in = exts; else delete m.ext_in
-      if (mts.length) m.media_type_in = mts; else delete m.media_type_in
-      if ((r._nameRegex || '').trim()) m.name_regex = r._nameRegex.trim(); else delete m.name_regex
-      if ((r._fact || '').trim()) m.fact = r._fact.trim(); else delete m.fact
+      if (contains.length) m.name_contains_any = contains
+      else delete m.name_contains_any
+      if (exts.length) m.ext_in = exts
+      else delete m.ext_in
+      if (mts.length) m.media_type_in = mts
+      else delete m.media_type_in
+      if ((r._nameRegex || '').trim()) m.name_regex = r._nameRegex.trim()
+      else delete m.name_regex
+      if ((r._fact || '').trim()) m.fact = r._fact.trim()
+      else delete m.fact
       if (Object.keys(m).length > 0) out.match = m
     }
     return out
@@ -89,45 +90,43 @@ function buildRulesetPayloadFromVisual() {
   return rs
 }
 
-async function switchMode(nextMode) {
-  if (nextMode === mode.value) return
-  syncingMode.value = true
-  try {
-    if (nextMode === 'yaml' && formModel.value) {
-      const res = await api('/api/v1/rules/render', { method: 'POST', body: { ruleset: buildRulesetPayloadFromVisual() } })
-      yamlBody.value = res.body_yaml
-      hydrateVisualFromRuleset(res.ruleset)
-    } else if (nextMode === 'visual') {
-      const res = await api('/api/v1/rules/render', { method: 'POST', body: { body_yaml: yamlBody.value } })
-      yamlBody.value = res.body_yaml
-      hydrateVisualFromRuleset(res.ruleset)
+// Toggle all built-in junk/ad trash rules with 1 simple switch
+const junkCleanEnabled = computed({
+  get() {
+    if (!formModel.value?.rules) return true
+    const junkRules = formModel.value.rules.filter((r) => r.action?.type === 'trash')
+    return junkRules.length === 0 || junkRules.some((r) => r.enabled)
+  },
+  set(val) {
+    if (!formModel.value?.rules) return
+    for (const r of formModel.value.rules) {
+      if (r.action?.type === 'trash') r.enabled = val
     }
-    mode.value = nextMode
-  } catch (e) {
-    emit('toast', `模式切换校验失败: ${e.message}`, 'error')
-  } finally {
-    syncingMode.value = false
   }
-}
+})
 
-async function ensureYAML() {
-  if (mode.value === 'visual' && formModel.value) {
-    const res = await api('/api/v1/rules/render', { method: 'POST', body: { ruleset: buildRulesetPayloadFromVisual() } })
-    yamlBody.value = res.body_yaml
-    return res.body_yaml
-  }
-  return yamlBody.value
-}
+// Show ONLY clear keyword -> folder classification rules (hide complex internal regex/system rules)
+const simpleKeywordRules = computed(() => {
+  if (!formModel.value?.rules) return []
+  return formModel.value.rules
+    .map((r, idx) => ({ r, idx }))
+    .filter(({ r }) => {
+      if (isComplexRule(r)) return false
+      if (r.action?.type !== 'move' && r.action?.type !== 'group_series') return false
+      // Show custom rules or rules with plain keywords + target folder
+      return (r._nameContainsText || '').trim() !== '' || String(r.id || '').startsWith('custom-rule-')
+    })
+})
 
-function addRule() {
+function addSimpleRule() {
   if (!formModel.value) return
   const n = (formModel.value.rules || []).length + 1
-  formModel.value.rules.push({
+  formModel.value.rules.unshift({
     id: `custom-rule-${n}`,
     tier: 'explicit',
     priority: 250,
     enabled: true,
-    action: { type: 'move', target: '自定义分类' },
+    action: { type: 'move', target: '我的分类' },
     keep_name: false,
     auto_safe: false,
     _nameContainsText: '',
@@ -144,25 +143,10 @@ function removeRule(idx) {
 
 async function load() {
   try {
-    const [cur, vers, ps] = await Promise.all([
-      api('/api/v1/rules'),
-      api('/api/v1/rules/versions'),
-      api('/api/v1/rule-patches')
-    ])
-    yamlBody.value = cur.record.body_yaml
-    hydrateVisualFromRuleset(cur.ruleset)
-    currentVer.value = cur.record.version
-    versions.value = vers.items || []
-    patches.value = ps.items || []
-  } catch (e) {
-    emit('toast', e.message, 'error')
-  }
-}
-
-async function previewImpact() {
-  try {
-    const bodyYaml = await ensureYAML()
-    impactResult.value = await api('/api/v1/rules/impact', { method: 'POST', body: { body_yaml: bodyYaml } })
+    const [cur, vers] = await Promise.all([api('/api/v1/rules'), api('/api/v1/rules/versions')])
+    hydrateFromRuleset(cur.ruleset)
+    const list = vers.items || []
+    previousVer.value = list.length > 1 ? list[1].version : 0
   } catch (e) {
     emit('toast', e.message, 'error')
   }
@@ -171,16 +155,12 @@ async function previewImpact() {
 async function saveRules() {
   saving.value = true
   try {
-    const payload = mode.value === 'visual'
-      ? { ruleset: buildRulesetPayloadFromVisual(), summary: summary.value || '通过可视化表单更新规则集' }
-      : { body_yaml: yamlBody.value, summary: summary.value || '更新规则集' }
-    const res = await api('/api/v1/rules', { method: 'PUT', body: payload })
-    currentVer.value = res.record.version
-    yamlBody.value = res.record.body_yaml
-    hydrateVisualFromRuleset(res.ruleset)
-    summary.value = ''
-    impactResult.value = null
-    emit('toast', `已保存新版本 v${res.record.version}`)
+    const res = await api('/api/v1/rules', {
+      method: 'PUT',
+      body: { ruleset: buildRulesetPayload(), summary: '更新分类规则' }
+    })
+    hydrateFromRuleset(res.ruleset)
+    emit('toast', '分类规则已保存')
     await load()
   } catch (e) {
     emit('toast', e.message, 'error')
@@ -189,10 +169,11 @@ async function saveRules() {
   }
 }
 
-async function restoreVersion(ver) {
+async function undoLastChange() {
+  if (!previousVer.value) return
   try {
-    const res = await api('/api/v1/rules/restore', { method: 'POST', body: { version: ver } })
-    emit('toast', `已从 v${ver} 恢复为新版本 v${res.record.version}`)
+    await api('/api/v1/rules/restore', { method: 'POST', body: { version: previousVer.value } })
+    emit('toast', '已恢复到上一次保存的规则')
     await load()
   } catch (e) {
     emit('toast', e.message, 'error')
@@ -200,27 +181,17 @@ async function restoreVersion(ver) {
 }
 
 async function runLiveTest() {
+  if (!formModel.value) return
   try {
-    const bodyYaml = await ensureYAML()
+    const rendered = await api('/api/v1/rules/render', { method: 'POST', body: { ruleset: buildRulesetPayload() } })
     testResult.value = await api('/api/v1/rules/test', {
       method: 'POST',
       body: {
-        body_yaml: bodyYaml,
+        body_yaml: rendered.body_yaml,
         sample_name: sampleName.value,
-        parent_name: sampleParent.value,
-        size: Number(sampleSize.value) || 0
+        size: 250000000
       }
     })
-  } catch (e) {
-    emit('toast', e.message, 'error')
-  }
-}
-
-async function applyPatch(id, reject = false) {
-  try {
-    const res = await api(`/api/v1/rule-patches/${id}/apply`, { method: 'POST', body: { reject } })
-    emit('toast', reject ? '已拒绝该 RulePatch' : `已合并 ${res.applied} 项规则至 v${res.ruleset_version}`)
-    await load()
   } catch (e) {
     emit('toast', e.message, 'error')
   }
@@ -230,256 +201,170 @@ onMounted(load)
 </script>
 
 <template>
-  <div class="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_360px] gap-4 items-start">
-    <!-- Left / Main Editor Column -->
-    <section class="loom-panel rounded-xl p-4 space-y-4">
-      <div class="flex flex-wrap items-center justify-between gap-3 border-b border-subtle pb-3">
-        <div class="flex items-center gap-3">
-          <div>
-            <h3 class="text-sm font-semibold text-ink">规则集管理 (v{{ currentVer }})</h3>
-            <p class="text-xs text-ink-muted">可视化表单与 sorter.rules/v1 YAML 双向同步校验</p>
-          </div>
-          <div class="inline-flex p-0.5 rounded-lg bg-subtle border border-subtle">
-            <button
-              type="button"
-              :disabled="syncingMode"
-              class="h-7 px-3 rounded-md text-xs font-medium transition-colors"
-              :class="mode === 'visual' ? 'bg-surface text-ink shadow-sm' : 'text-ink-secondary hover:text-ink'"
-              @click="switchMode('visual')"
-            >
-              可视化表单
-            </button>
-            <button
-              type="button"
-              :disabled="syncingMode"
-              class="h-7 px-3 rounded-md text-xs font-medium transition-colors"
-              :class="mode === 'yaml' ? 'bg-surface text-ink shadow-sm' : 'text-ink-secondary hover:text-ink'"
-              @click="switchMode('yaml')"
-            >
-              YAML 源码
-            </button>
-          </div>
-        </div>
-        <div class="flex items-center gap-2">
-          <button type="button" class="h-8 px-3 rounded-lg border border-subtle bg-surface text-xs font-medium hover:border-strong" @click="previewImpact">
-            影响预估
-          </button>
-          <button type="button" :disabled="saving" class="h-8 px-3.5 rounded-lg bg-accent hover:bg-accent-hover text-white text-xs font-semibold" @click="saveRules">
-            {{ saving ? '保存中...' : '保存新版本' }}
-          </button>
-        </div>
-      </div>
-
-      <div v-if="impactResult" class="p-3 rounded-lg border border-accent/30 bg-accent/5 text-xs space-y-1">
-        <div class="font-semibold text-ink">
-          影响预估: {{ impactResult.has_snapshot ? `本次改动将改变最新快照中 ${impactResult.changed_count} / ${impactResult.total_units} 个项目的决策` : '暂无可用快照' }}
-        </div>
-        <div v-for="(sp, i) in (impactResult.samples || []).slice(0, 5)" :key="i" class="font-mono text-ink-secondary truncate">
-          {{ sp.name }}: {{ sp.before.target || sp.before.action }} -> {{ sp.after.target || sp.after.action }}
-        </div>
-      </div>
-
-      <input
-        v-model="summary"
-        placeholder="本次版本变更摘要（可选）"
-        class="w-full h-8 px-3 rounded-lg border border-subtle bg-surface text-xs"
-      />
-
-      <!-- VISUAL FORM MODE -->
-      <div v-if="mode === 'visual' && formModel" class="space-y-4">
-        <!-- Defaults Grid -->
-        <div class="p-3.5 rounded-lg border border-subtle bg-subtle/30 space-y-3">
-          <div class="text-xs font-semibold text-ink">全局默认策略</div>
-          <div class="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
-            <label class="space-y-1">
-              <span class="text-ink-muted">文件冲突策略</span>
-              <select v-model="formModel.defaults.conflict" class="w-full h-8 px-2 rounded-lg border border-subtle bg-surface">
-                <option value="skip">跳过 (skip)</option>
-                <option value="rename_suffix">后缀重命名</option>
-              </select>
-            </label>
-            <label class="space-y-1">
-              <span class="text-ink-muted">目录冲突策略</span>
-              <select v-model="formModel.defaults.dir_conflict" class="w-full h-8 px-2 rounded-lg border border-subtle bg-surface">
-                <option value="merge_into">合并入目标</option>
-                <option value="skip">跳过</option>
-              </select>
-            </label>
-            <label class="space-y-1">
-              <span class="text-ink-muted">合集目录默认策略</span>
-              <select v-model="formModel.defaults.collection_policy" class="w-full h-8 px-2 rounded-lg border border-subtle bg-surface">
-                <option value="keep_whole">整包保留</option>
-                <option value="split">拆包整理</option>
-              </select>
-            </label>
-            <label class="space-y-1">
-              <span class="text-ink-muted">日期前缀格式</span>
-              <select v-model="formModel.defaults.date_prefix_format" class="w-full h-8 px-2 rounded-lg border border-subtle bg-surface">
-                <option value="auto">自动 (auto)</option>
-                <option value="ym">年月 (ym)</option>
-                <option value="year">年份 (year)</option>
-                <option value="none">不添加</option>
-              </select>
-            </label>
-            <label class="space-y-1">
-              <span class="text-ink-muted">最大扫描深度</span>
-              <input v-model.number="formModel.defaults.max_depth" type="number" min="1" max="16" class="w-full h-8 px-2.5 rounded-lg border border-subtle bg-surface font-mono num-tabular" />
-            </label>
-            <label class="space-y-1">
-              <span class="text-ink-muted">早于年份隔离阈值</span>
-              <input v-model.number="formModel.defaults.delete_before_year" type="number" min="1990" max="2035" class="w-full h-8 px-2.5 rounded-lg border border-subtle bg-surface font-mono num-tabular" />
-            </label>
-            <label class="space-y-1">
-              <span class="text-ink-muted">自动安全上限</span>
-              <input v-model.number="formModel.defaults.max_auto_items" type="number" min="1" max="500" class="w-full h-8 px-2.5 rounded-lg border border-subtle bg-surface font-mono num-tabular" />
-            </label>
-            <div class="flex flex-col justify-end gap-1.5 pb-1">
-              <label class="inline-flex items-center gap-1.5 cursor-pointer">
-                <input v-model="formModel.defaults.auto_clean_empty_dirs" type="checkbox" />
-                <span>自动清理空目录</span>
-              </label>
-              <label class="inline-flex items-center gap-1.5 cursor-pointer">
-                <input v-model="formModel.defaults.split_photo_set" type="checkbox" />
-                <span>拆分图集套包</span>
-              </label>
-            </div>
-          </div>
-          <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs pt-1">
-            <label class="space-y-1">
-              <span class="text-ink-muted">受保护目录名（逗号分隔，永不移动）</span>
-              <input v-model="protectedDirsText" class="w-full h-8 px-2.5 rounded-lg border border-subtle bg-surface" />
-            </label>
-            <label class="space-y-1">
-              <span class="text-ink-muted">强场景标签（逗号分隔，优先日期归档）</span>
-              <input v-model="strongTagsText" class="w-full h-8 px-2.5 rounded-lg border border-subtle bg-surface" />
-            </label>
-          </div>
-        </div>
-
-        <!-- Structured Rules List -->
-        <div class="space-y-2.5">
-          <div class="flex items-center justify-between">
-            <div class="text-xs font-semibold text-ink">分类与动作规则 ({{ formModel.rules.length }} 条)</div>
-            <button type="button" class="h-7 px-2.5 rounded-md border border-subtle bg-surface text-xs text-accent hover:border-accent flex items-center gap-1" @click="addRule">
-              <LoomIcon name="plus" :size="13" />
-              <span>新增规则</span>
-            </button>
-          </div>
-
-          <div class="space-y-2 max-h-[54vh] overflow-y-auto loom-scroll pr-1">
-            <div
-              v-for="(r, idx) in formModel.rules"
-              :key="idx"
-              class="p-3 rounded-lg border border-subtle bg-surface space-y-2.5 text-xs"
-            >
-              <div class="flex flex-wrap items-center gap-2">
-                <input v-model="r.enabled" type="checkbox" title="启用/停用" />
-                <input v-model="r.id" placeholder="规则 ID (slug)" class="h-7 w-40 px-2 rounded-md border border-subtle bg-subtle/40 font-mono text-ink" />
-                <select v-model="r.tier" class="h-7 px-2 rounded-md border border-subtle bg-surface">
-                  <option v-for="t in TIERS" :key="t" :value="t">{{ t }}</option>
-                </select>
-                <label class="inline-flex items-center gap-1 text-ink-muted">
-                  <span>P</span>
-                  <input v-model.number="r.priority" type="number" class="h-7 w-16 px-2 rounded-md border border-subtle bg-surface font-mono num-tabular text-ink" />
-                </label>
-                <select v-model="r.action.type" class="h-7 px-2 rounded-md border border-subtle bg-surface font-medium">
-                  <option v-for="a in ACTIONS" :key="a" :value="a">{{ a }}</option>
-                </select>
-                <input
-                  v-if="r.action.type === 'move' || r.action.type === 'group_series' || r.action.type === 'flatten_shell'"
-                  v-model="r.action.target"
-                  placeholder="目标相对路径模板，例如 按日期/{date.y}年"
-                  class="h-7 flex-1 min-w-[180px] px-2 rounded-md border border-subtle bg-surface font-mono"
-                />
-                <input
-                  v-else-if="r.action.type === 'quarantine'"
-                  v-model="r.action.subdir"
-                  placeholder="隔离区子目录"
-                  class="h-7 flex-1 min-w-[140px] px-2 rounded-md border border-subtle bg-surface font-mono"
-                />
-                <button type="button" class="ml-auto text-ink-muted hover:text-red-600 p-1" aria-label="删除规则" @click="removeRule(idx)">
-                  <LoomIcon name="trash" :size="14" />
-                </button>
-              </div>
-
-              <!-- Simple Match Fields (or note if complex all/any/none) -->
-              <div v-if="r.match && ((r.match.all && r.match.all.length) || (r.match.any && r.match.any.length) || (r.match.none && r.match.none.length))" class="text-[11px] text-ink-muted font-mono bg-subtle/40 px-2.5 py-1.5 rounded-md">
-                复合条件 (all/any/none) 已保留，如需精细编辑请切换至「YAML 源码」模式
-              </div>
-              <div v-else class="grid grid-cols-1 md:grid-cols-3 gap-2">
-                <input v-model="r._nameContainsText" placeholder="名称包含关键词（逗号分隔）" class="h-7 px-2 rounded-md border border-subtle bg-subtle/30" />
-                <input v-model="r._extInText" placeholder="扩展名（如 .mp4, .mkv）" class="h-7 px-2 rounded-md border border-subtle bg-subtle/30 font-mono" />
-                <input v-model="r._fact" placeholder="Fact 条件（如 date.has_year）" class="h-7 px-2 rounded-md border border-subtle bg-subtle/30 font-mono" />
-              </div>
-
-              <div class="flex items-center gap-4 text-[11px] text-ink-secondary">
-                <label class="inline-flex items-center gap-1 cursor-pointer"><input v-model="r.keep_name" type="checkbox" /> 保留原文件名</label>
-                <label class="inline-flex items-center gap-1 cursor-pointer"><input v-model="r.auto_safe" type="checkbox" /> 允许自动安全执行</label>
-                <label class="inline-flex items-center gap-1 cursor-pointer"><input v-model="r.action.review_required" type="checkbox" /> 标记需人工复核</label>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <!-- YAML SOURCE MODE -->
-      <textarea
-        v-else
-        v-model="yamlBody"
-        spellcheck="false"
-        class="w-full min-h-[540px] p-3 rounded-lg border border-subtle bg-subtle/40 font-mono text-xs leading-relaxed text-ink resize-y"
-      />
-    </section>
-
-    <!-- Right Column: Live Test, Version History & RulePatches -->
+  <div v-if="formModel" class="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_320px] gap-4 items-start">
+    <!-- Main Simple Column -->
     <div class="space-y-4">
-      <section class="loom-panel rounded-xl p-4 space-y-3">
-        <h3 class="text-sm font-semibold text-ink">实时试跑验证 (Trace)</h3>
-        <div class="space-y-2 text-xs">
-          <input v-model="sampleName" placeholder="测试文件名" class="w-full h-8 px-2.5 rounded-lg border border-subtle bg-surface font-mono" />
-          <div class="grid grid-cols-2 gap-2">
-            <input v-model="sampleParent" placeholder="父目录名（可选）" class="h-8 px-2.5 rounded-lg border border-subtle bg-surface" />
-            <input v-model.number="sampleSize" type="number" placeholder="大小 (Bytes)" class="h-8 px-2.5 rounded-lg border border-subtle bg-surface font-mono num-tabular" />
+      <!-- 1. Three Plain Switches -->
+      <section class="loom-panel rounded-xl p-4 space-y-3.5 text-xs">
+        <div class="flex items-center justify-between gap-2">
+          <div>
+            <h3 class="text-sm font-semibold text-ink">基础整理开关</h3>
+            <p class="text-[11px] text-ink-muted mt-0.5">默认已经选好了最安全的方案，不用改也能直接整理</p>
           </div>
-          <button type="button" class="w-full h-8 rounded-lg bg-accent hover:bg-accent-hover text-white font-medium" @click="runLiveTest">
-            立即试跑
+          <div class="flex items-center gap-2">
+            <button
+              v-if="previousVer > 0"
+              type="button"
+              class="h-8 px-3 rounded-lg border border-subtle bg-surface text-xs text-ink-secondary hover:text-ink cursor-pointer"
+              @click="undoLastChange"
+            >
+              撤销上次修改
+            </button>
+            <button
+              type="button"
+              :disabled="saving"
+              class="h-8 px-4 rounded-lg bg-accent hover:bg-accent-hover text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+              @click="saveRules"
+            >
+              {{ saving ? '保存中...' : '保存修改' }}
+            </button>
+          </div>
+        </div>
+
+        <div class="divide-y divide-subtle border border-subtle rounded-xl overflow-hidden">
+          <label class="px-3.5 py-2.5 flex items-center justify-between gap-3 bg-surface cursor-pointer">
+            <div>
+              <div class="font-medium text-ink">自动清理推广 / 广告垃圾</div>
+              <div class="text-[11px] text-ink-muted">遇到网址快捷方式、广告宣传图等，自动放进回收站（保留30天，不直接删除）</div>
+            </div>
+            <input v-model="junkCleanEnabled" type="checkbox" class="h-4 w-4 rounded shrink-0" />
+          </label>
+          <label class="px-3.5 py-2.5 flex items-center justify-between gap-3 bg-surface cursor-pointer">
+            <div>
+              <div class="font-medium text-ink">文件移走后自动删掉空文件夹</div>
+              <div class="text-[11px] text-ink-muted">避免网盘里留下一堆空壳文件夹</div>
+            </div>
+            <input v-model="formModel.defaults.auto_clean_empty_dirs" type="checkbox" class="h-4 w-4 rounded shrink-0" />
+          </label>
+          <label class="px-3.5 py-2.5 flex items-center justify-between gap-3 bg-surface cursor-pointer">
+            <div>
+              <div class="font-medium text-ink">多文件合集包默认整包移动</div>
+              <div class="text-[11px] text-ink-muted">写真图集、多集视频等打包文件夹直接整个搬走，不拆散</div>
+            </div>
+            <input
+              :checked="formModel.defaults.collection_policy === 'keep_whole'"
+              type="checkbox"
+              class="h-4 w-4 rounded shrink-0"
+              @change="formModel.defaults.collection_policy = $event.target.checked ? 'keep_whole' : 'split'"
+            />
+          </label>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+          <label class="space-y-1">
+            <span class="text-ink-secondary font-medium">遇到重名文件怎么处理</span>
+            <select v-model="formModel.defaults.conflict" class="w-full h-9 px-3 rounded-lg border border-subtle bg-surface">
+              <option value="skip">跳过不动（绝不覆盖原文件）</option>
+              <option value="rename_suffix">自动在末尾加 (2) 保留两份</option>
+            </select>
+          </label>
+          <label class="space-y-1">
+            <span class="text-ink-secondary font-medium">不想被移动的文件夹名称（逗号分隔）</span>
+            <input v-model="protectedDirsText" placeholder="例如：原包留存, 个人收藏" class="w-full h-9 px-3 rounded-lg border border-subtle bg-surface" />
+          </label>
+        </div>
+      </section>
+
+      <!-- 2. Simple Keyword -> Folder List -->
+      <section class="loom-panel rounded-xl p-4 space-y-3 text-xs">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 class="text-sm font-semibold text-ink">按关键词自动分文件夹</h3>
+            <p class="text-[11px] text-ink-muted mt-0.5">只要文件名里包含你写的词，整理时就自动放到对应的文件夹里</p>
+          </div>
+          <button
+            type="button"
+            class="h-8 px-3 rounded-lg bg-accent/10 text-accent hover:bg-accent/15 font-semibold flex items-center gap-1 cursor-pointer"
+            @click="addSimpleRule"
+          >
+            <LoomIcon name="plus" :size="13" />
+            <span>加一条分类</span>
           </button>
         </div>
-        <div v-if="testResult" class="p-3 rounded-lg bg-subtle/50 border border-subtle text-xs space-y-1.5 font-mono">
-          <div>命中: <strong class="text-accent">{{ testResult.decision.rule_id }}</strong> ({{ testResult.decision.tier }})</div>
-          <div>动作: {{ testResult.decision.action }} -> {{ testResult.decision.target || '(原位)' }}</div>
-          <div>改名: {{ testResult.decision.name_after }}</div>
-        </div>
-      </section>
 
-      <section class="loom-panel rounded-xl p-4 space-y-2.5">
-        <h3 class="text-sm font-semibold text-ink">版本历史</h3>
-        <div class="space-y-1.5 max-h-56 overflow-y-auto loom-scroll">
-          <div v-for="v in versions" :key="v.id" class="p-2 rounded-lg bg-subtle/40 text-xs flex items-center justify-between gap-2">
-            <div class="min-w-0">
-              <div class="font-medium text-ink font-mono">v{{ v.version }} · {{ v.author }}</div>
-              <div class="text-ink-muted truncate">{{ v.summary }} · {{ fmtTime(v.created_at) }}</div>
-            </div>
-            <button v-if="v.version !== currentVer" type="button" class="text-accent hover:underline shrink-0" @click="restoreVersion(v.version)">恢复</button>
-          </div>
+        <div v-if="simpleKeywordRules.length === 0" class="py-8 text-center text-ink-muted">
+          还没有自定义关键词分类，点右上角「加一条分类」即可添加
         </div>
-      </section>
-
-      <section v-if="patches.length > 0" class="loom-panel rounded-xl p-4 space-y-2.5">
-        <h3 class="text-sm font-semibold text-ink">待审 RulePatch ({{ patches.filter(p => p.status === 'pending').length }})</h3>
-        <div class="space-y-2 max-h-48 overflow-y-auto loom-scroll">
-          <div v-for="p in patches" :key="p.id" class="p-2.5 rounded-lg border border-subtle text-xs space-y-1.5">
-            <div class="flex items-center justify-between">
-              <span class="font-mono text-ink">{{ p.id.slice(0, 10) }}</span>
-              <span class="px-1.5 py-0.5 rounded bg-subtle text-[11px]">{{ p.status }}</span>
+        <div v-else class="space-y-2">
+          <div
+            v-for="{ r, idx } in simpleKeywordRules"
+            :key="idx"
+            class="p-3 rounded-xl border border-subtle bg-subtle/20 flex flex-col sm:flex-row sm:items-center gap-2.5 transition-opacity"
+            :class="!r.enabled ? 'opacity-55' : ''"
+          >
+            <input v-model="r.enabled" type="checkbox" title="开启或关闭" class="h-4 w-4 rounded shrink-0 cursor-pointer" />
+            <div class="flex-1 grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <input
+                v-model="r._nameContainsText"
+                placeholder="文件名包含哪些词（逗号隔开）"
+                class="h-8 px-2.5 rounded-lg border border-subtle bg-surface"
+              />
+              <div class="flex items-center gap-2">
+                <LoomIcon name="arrow-right" :size="13" class="text-ink-muted shrink-0 hidden sm:block" />
+                <input
+                  v-model="r.action.target"
+                  placeholder="放到哪个文件夹（如 精品/酒店）"
+                  class="h-8 flex-1 px-2.5 rounded-lg border border-subtle bg-surface"
+                />
+              </div>
             </div>
-            <div v-if="p.status === 'pending'" class="flex gap-2">
-              <button type="button" class="h-7 px-2.5 rounded bg-accent text-white" @click="applyPatch(p.id, false)">审阅并合并</button>
-              <button type="button" class="h-7 px-2.5 rounded border border-subtle" @click="applyPatch(p.id, true)">拒绝</button>
-            </div>
+            <button
+              type="button"
+              class="text-ink-muted hover:text-red-600 p-1.5 cursor-pointer self-end sm:self-center"
+              aria-label="删除这条分类"
+              @click="removeRule(idx)"
+            >
+              <LoomIcon name="trash" :size="14" />
+            </button>
           </div>
         </div>
       </section>
     </div>
+
+    <!-- Right Column: 1-Line Live Tester -->
+    <section class="loom-panel rounded-xl p-4 space-y-3 text-xs">
+      <div>
+        <h3 class="text-sm font-semibold text-ink">放个文件名试试</h3>
+        <p class="text-[11px] text-ink-muted mt-0.5">看看按现在的规则，它会被分到哪里</p>
+      </div>
+      <input
+        v-model="sampleName"
+        placeholder="输入任意文件名..."
+        class="w-full h-9 px-3 rounded-lg border border-subtle bg-surface"
+        @keyup.enter="runLiveTest"
+      />
+      <button
+        type="button"
+        class="w-full h-9 rounded-lg bg-accent hover:bg-accent-hover text-white font-semibold cursor-pointer"
+        @click="runLiveTest"
+      >
+        测试会分到哪
+      </button>
+
+      <div v-if="testResult" class="p-3.5 rounded-xl bg-subtle/35 border border-subtle space-y-2">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-ink-muted">整理方式</span>
+          <span class="font-semibold text-accent">{{ ACTION_CN[testResult.decision.action] || testResult.decision.action }}</span>
+        </div>
+        <div class="flex items-start justify-between gap-2">
+          <span class="text-ink-muted shrink-0">目标位置</span>
+          <span class="text-ink font-medium text-right break-all">{{ testResult.decision.target || '留在原文件夹' }}</span>
+        </div>
+        <div class="flex items-start justify-between gap-2">
+          <span class="text-ink-muted shrink-0">整理后名称</span>
+          <span class="text-ink text-right break-all">{{ testResult.decision.name_after }}</span>
+        </div>
+      </div>
+    </section>
   </div>
 </template>

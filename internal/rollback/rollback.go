@@ -209,6 +209,12 @@ func BuildPurgePlan(backend, libraryRoot, trashRunID string) (storage.PlanRecord
 	var srcRef storage.BackendRef
 	if backend == "local" {
 		srcRef = storage.BackendRef{Path: filepath.Join(libraryRoot, ".sorter-trash", trashRunID)}
+	} else if backend == "cd2" {
+		root := strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(libraryRoot), "\\", "/"), "/")
+		if root == "" {
+			root = "/"
+		}
+		srcRef = storage.BackendRef{Path: root + "/.sorter-trash/" + trashRunID}
 	} else {
 		srcRef = storage.BackendRef{FID: trashRunID, ParentCID: libraryRoot}
 	}

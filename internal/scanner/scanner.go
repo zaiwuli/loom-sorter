@@ -150,7 +150,7 @@ func (sc *Scanner) runScan(ctx context.Context, be adapter.Backend, rs *rules.Ru
 		job.Cursor.Queue = job.Cursor.Queue[1:]
 
 		var listRef storage.BackendRef
-		if be.Kind() == "local" {
+		if be.Kind() == "local" || be.Kind() == "cd2" {
 			listRef = storage.BackendRef{Path: cur.Ref}
 		} else {
 			listRef = storage.BackendRef{FID: strings.TrimPrefix(cur.Ref, "cid:")}

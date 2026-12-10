@@ -128,6 +128,29 @@ func (s *Server) quickRootsFor(backend string) []BrowseQuickRoot {
 			Source:  src,
 		})
 	}
+	if backend == "cd2" {
+		cd2St := s.loadCD2Settings()
+		add("cd2_root", "115 默认目录", cd2St.RootPath, "cd2")
+		if cd2St.LoomExtractPath != "" {
+			add("cd2_loom_extract", "Loom 解压输出", cd2St.LoomExtractPath, "cd2")
+		} else if s.bridge != nil {
+			br := s.bridge.State()
+			if g := guessLoomCD2Subdir(cd2St.P115MountPrefix, br.CloudRootName, br.ExtractOutputName); g != "" {
+				add("cd2_loom_extract", "Loom 解压输出", g, "cd2")
+			}
+		}
+		if cd2St.LoomOfflinePath != "" {
+			add("cd2_loom_offline", "Loom 离线目录", cd2St.LoomOfflinePath, "cd2")
+		} else if s.bridge != nil {
+			br := s.bridge.State()
+			if g := guessLoomCD2Subdir(cd2St.P115MountPrefix, br.CloudRootName, br.OfflineName); g != "" {
+				add("cd2_loom_offline", "Loom 离线目录", g, "cd2")
+			}
+		}
+		add("cd2_lib", "整理目标库", cd2St.LibraryRoot, "cd2")
+		add("cd2_slash", "全部网盘 (/)", "/", "cd2")
+		return roots
+	}
 	if s.bridge != nil {
 		br := s.bridge.State()
 		if br.Available {
@@ -211,18 +234,22 @@ func (s *Server) saveLoomTaskState(taskID string, st loomTaskSortState) error {
 func (s *Server) handleListLoomTasks(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	p115Connected := s.p115Cli != nil
+	cd2Connected := s.cd2BE != nil
 	s.mu.RUnlock()
 	if s.bridge == nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"available":      false,
 			"error":          "桥接未初始化",
 			"p115_connected": p115Connected,
+			"cd2_connected":  cd2Connected,
 			"items":          []any{},
 		})
 		return
 	}
 	br, _ := s.bridge.SyncIfChanged(r.Context())
 	states := s.loadLoomTaskStates()
+	cd2St := s.loadCD2Settings()
+	cidCache := s.loadCIDPathCache()
 	type taskItem struct {
 		ID              int64  `json:"id"`
 		Kind            string `json:"kind"`
@@ -236,6 +263,8 @@ func (s *Server) handleListLoomTasks(w http.ResponseWriter, r *http.Request) {
 		ResolvedBackend string `json:"resolved_backend,omitempty"`
 		ResolvedRef     string `json:"resolved_ref,omitempty"`
 		ResolvedLabel   string `json:"resolved_label,omitempty"`
+		CD2Path         string `json:"cd2_path,omitempty"`
+		CD2Exact        bool   `json:"cd2_exact,omitempty"`
 		SortStatus      string `json:"sort_status"`
 		LastPlanID      string `json:"last_plan_id,omitempty"`
 		SortedAt        string `json:"sorted_at,omitempty"`
@@ -257,7 +286,11 @@ func (s *Server) handleListLoomTasks(w http.ResponseWriter, r *http.Request) {
 		if sortStatus == "" {
 			sortStatus = "pending"
 		}
-		canSort := t.Status == "done" && t.ResolvedRef != "" && (t.ResolvedBackend == "local" || p115Connected)
+		cd2Path, cd2Exact := "", false
+		if cd2Connected && t.ResolvedBackend != "local" {
+			cd2Path, cd2Exact = s.resolveLoomTaskCD2Static(t, br, cd2St, cidCache)
+		}
+		canSort := t.Status == "done" && (t.ResolvedBackend == "local" || p115Connected || cd2Connected)
 		switch t.Status {
 		case "running", "queued", "paused":
 			stats["active"]++
@@ -286,6 +319,8 @@ func (s *Server) handleListLoomTasks(w http.ResponseWriter, r *http.Request) {
 			ResolvedBackend: t.ResolvedBackend,
 			ResolvedRef:     t.ResolvedRef,
 			ResolvedLabel:   t.ResolvedLabel,
+			CD2Path:         cd2Path,
+			CD2Exact:        cd2Exact,
 			SortStatus:      sortStatus,
 			LastPlanID:      ss.LastPlanID,
 			SortedAt:        ss.UpdatedAt,
@@ -298,6 +333,7 @@ func (s *Server) handleListLoomTasks(w http.ResponseWriter, r *http.Request) {
 		"error":          br.Error,
 		"last_synced_at": br.LastSyncedAt,
 		"p115_connected": p115Connected,
+		"cd2_connected":  cd2Connected,
 		"stats":          stats,
 		"items":          items,
 	})
@@ -357,8 +393,8 @@ func (s *Server) handleUpsertFolderPolicy(w http.ResponseWriter, r *http.Request
 	if body.Backend == "" {
 		body.Backend = "local"
 	}
-	if body.Backend != "local" && body.Backend != "p115" {
-		writeErr(w, http.StatusBadRequest, "INVALID_BACKEND", "backend 必须为 local 或 p115")
+	if body.Backend != "local" && body.Backend != "p115" && body.Backend != "cd2" {
+		writeErr(w, http.StatusBadRequest, "INVALID_BACKEND", "backend 必须为 local、p115 或 cd2")
 		return
 	}
 	body.FolderKey = strings.TrimSpace(body.FolderKey)
@@ -492,8 +528,42 @@ func (s *Server) handleBrowse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if backend == "cd2" {
+		s.mu.RLock()
+		cd2BE := s.cd2BE
+		s.mu.RUnlock()
+		if cd2BE == nil {
+			writeErr(w, http.StatusBadRequest, "CD2_NOT_CONNECTED", "CloudDrive2 未连接（请先在「CloudDrive2 连接」插件卡片中配置并启用）")
+			return
+		}
+		targetPath := adapter.CleanCD2Path(ref)
+		forceRefresh := r.URL.Query().Get("refresh") == "1"
+		entries, err := cd2BE.ListDirWithOptions(r.Context(), storage.BackendRef{Path: targetPath}, forceRefresh)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "BROWSE_ERROR", err.Error())
+			return
+		}
+		breadcrumbs, parentRef := buildCD2Breadcrumbs(targetPath)
+		curName := "CloudDrive2"
+		if targetPath != "/" {
+			curName = path.Base(targetPath)
+		}
+		out := mapBrowseEntries(entries, policies, lockedRefs, false)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"backend":       "cd2",
+			"current_ref":   targetPath,
+			"current_name":  curName,
+			"parent_ref":    parentRef,
+			"breadcrumbs":   breadcrumbs,
+			"quick_roots":   quickRoots,
+			"entries":       out,
+			"force_refresh": forceRefresh,
+		})
+		return
+	}
+
 	if backend != "local" {
-		writeErr(w, http.StatusBadRequest, "UNSUPPORTED_BACKEND", "仅支持 local 或 p115")
+		writeErr(w, http.StatusBadRequest, "UNSUPPORTED_BACKEND", "仅支持 local、p115 或 cd2")
 		return
 	}
 	s.mu.RLock()
@@ -529,6 +599,8 @@ func mapBrowseEntries(entries []adapter.Entry, policies map[string]string, locke
 		parentRef := filepath.Dir(e.BackendRef.Path)
 		if is115 {
 			ref = e.BackendRef.FID
+			parentRef = e.BackendRef.ParentCID
+		} else if e.BackendRef.ParentCID != "" && strings.HasPrefix(e.StableKey, "cd2:") {
 			parentRef = e.BackendRef.ParentCID
 		}
 		pol := ""
@@ -591,6 +663,27 @@ func buildLocalBreadcrumbs(current, mediaRoot string, lb *adapter.LocalBackend) 
 				continue
 			}
 			acc = filepath.Join(acc, seg)
+			bc = append(bc, BrowseBreadcrumb{Name: seg, Ref: acc})
+		}
+	}
+	parent := ""
+	if len(bc) >= 2 {
+		parent = bc[len(bc)-2].Ref
+	}
+	return bc, parent
+}
+
+func buildCD2Breadcrumbs(targetPath string) ([]BrowseBreadcrumb, string) {
+	clean := adapter.CleanCD2Path(targetPath)
+	bc := []BrowseBreadcrumb{{Name: "CloudDrive2", Ref: "/"}}
+	if clean != "/" {
+		parts := strings.Split(strings.Trim(clean, "/"), "/")
+		acc := ""
+		for _, seg := range parts {
+			if seg == "" {
+				continue
+			}
+			acc += "/" + seg
 			bc = append(bc, BrowseBreadcrumb{Name: seg, Ref: acc})
 		}
 	}
@@ -698,20 +791,22 @@ func (s *Server) handleWorkbenchPreview(w http.ResponseWriter, r *http.Request) 
 	}
 	tree := buildTargetTree(built.Decisions, built.Plan.Conflicts)
 	policies, _ := s.store.ListFolderPolicies(body.Backend)
+	suggestedTargets := s.collectSuggestedTargets()
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"cached":           cached,
-		"scanned_at":       id.FormatUTC(scannedAt),
-		"root_ref":         body.RootRef,
-		"library_root":     built.Plan.LibraryRoot,
-		"item_count":       snap.ItemCount,
-		"complete":         snap.Complete,
-		"plan":             built.Plan,
-		"decisions":        built.Decisions,
-		"target_tree":      tree,
-		"auto_safe":        autoSafe,
-		"auto_safe_reason": autoReason,
-		"folder_policies":  policies,
+		"cached":            cached,
+		"scanned_at":        id.FormatUTC(scannedAt),
+		"root_ref":          body.RootRef,
+		"library_root":      built.Plan.LibraryRoot,
+		"item_count":        snap.ItemCount,
+		"complete":          snap.Complete,
+		"plan":              built.Plan,
+		"decisions":         built.Decisions,
+		"target_tree":       tree,
+		"suggested_targets": suggestedTargets,
+		"auto_safe":         autoSafe,
+		"auto_safe_reason":  autoReason,
+		"folder_policies":   policies,
 	})
 }
 
@@ -839,7 +934,9 @@ func (s *Server) buildLivePlan(ctx context.Context, snap storage.Snapshot, libra
 	appSt := s.loadAppSettings()
 	libRoot := strings.TrimSpace(libraryRoot)
 	if libRoot == "" {
-		if snap.Backend == "p115" {
+		if snap.Backend == "cd2" {
+			libRoot = s.loadCD2Settings().LibraryRoot
+		} else if snap.Backend == "p115" {
 			libRoot = strings.TrimSpace(appSt.P115LibraryRootCID)
 			if (libRoot == "" || libRoot == "0") && s.bridge != nil {
 				if br := s.bridge.State(); br.Available && strings.TrimSpace(br.CloudRootCID) != "" {
@@ -889,6 +986,26 @@ func (s *Server) buildLivePlan(ctx context.Context, snap storage.Snapshot, libra
 	})
 	autoSafe, autoReason := planner.CanAutoExecute(built.Plan, built.Decisions, rs)
 	return built, autoSafe, autoReason, nil
+}
+
+func (s *Server) collectSuggestedTargets() []string {
+	rs, _, err := s.currentRuleSet()
+	if err != nil || rs == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, r := range rs.Rules {
+		t := strings.TrimSpace(r.Action.Target)
+		if t == "" || strings.Contains(t, "{") {
+			continue
+		}
+		if !seen[t] {
+			seen[t] = true
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 func buildTargetTree(decisions []planner.DecisionDetail, conflicts []storage.PlanConflict) []TargetTreeNode {

@@ -381,9 +381,9 @@ func BuildPlan(in BuildInput) BuildResult {
 		})
 	}
 
-	// Assign waves: Wave 1 = Canary <= 50 ops; subsequent waves <= 1500 (p115) or <= 5000 (local) (S-SAF-10, S-SAF-11)
+	// Assign waves: Wave 1 = Canary <= 50 ops; subsequent waves <= 1500 (p115/cd2) or <= 5000 (local) (S-SAF-10, S-SAF-11)
 	waveCap := 5000
-	if in.Snapshot.Backend == "p115" {
+	if in.Snapshot.Backend == "p115" || in.Snapshot.Backend == "cd2" {
 		waveCap = 1500
 	}
 	for i := range ops {
@@ -609,6 +609,19 @@ func resolveTargetParentRef(backend, libraryRoot, relDir string) storage.Backend
 			return storage.BackendRef{Path: libraryRoot}
 		}
 		return storage.BackendRef{Path: filepath.Join(libraryRoot, filepath.FromSlash(relDir))}
+	}
+	if backend == "cd2" {
+		root := strings.ReplaceAll(strings.TrimSpace(libraryRoot), "\\", "/")
+		if root == "" {
+			root = "/"
+		}
+		if !strings.HasPrefix(root, "/") {
+			root = "/" + root
+		}
+		if relDir == "" || relDir == "." {
+			return storage.BackendRef{Path: path.Clean(root)}
+		}
+		return storage.BackendRef{Path: path.Clean(path.Join(root, relDir))}
 	}
 	// p115: Path carries relative target path under LibraryRoot (resolved during mkdir wave)
 	return storage.BackendRef{Path: relDir, ParentCID: libraryRoot}

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/zaiwuli/loom-sorter/internal/adapter"
+	"github.com/zaiwuli/loom-sorter/internal/cd2"
 	"github.com/zaiwuli/loom-sorter/internal/config"
 	"github.com/zaiwuli/loom-sorter/internal/events"
 	"github.com/zaiwuli/loom-sorter/internal/executor"
@@ -52,6 +53,8 @@ type Server struct {
 
 	mu           sync.RWMutex
 	localBE      *adapter.LocalBackend
+	cd2Cli       *cd2.Client
+	cd2BE        *adapter.CD2Backend
 	p115Gov      *p115.Governor
 	p115GW       *p115.Gateway
 	p115Cli      *p115.Client
@@ -117,6 +120,9 @@ func NewServer(cfg config.Config, store *storage.Store, webFS fs.FS) (*Server, e
 	if s.p115BE != nil {
 		backends["p115"] = s.p115BE
 	}
+	if s.cd2BE != nil {
+		backends["cd2"] = s.cd2BE
+	}
 	if n, err := s.exec.RecoverInterruptedRuns(context.Background(), backends); err == nil && n > 0 {
 		s.logEvent("warn", "recovery", "启动检测到未完成运行，已执行崩溃恢复")
 	}
@@ -126,13 +132,20 @@ func NewServer(cfg config.Config, store *storage.Store, webFS fs.FS) (*Server, e
 	return s, nil
 }
 
-// Close gracefully stops background loops.
+// Close gracefully stops background loops and gRPC connections.
 func (s *Server) Close() {
 	select {
 	case <-s.stopCh:
 	default:
 		close(s.stopCh)
 	}
+	s.mu.Lock()
+	if s.cd2Cli != nil {
+		_ = s.cd2Cli.Close()
+		s.cd2Cli = nil
+		s.cd2BE = nil
+	}
+	s.mu.Unlock()
 }
 
 func (s *Server) loadAppSettings() AppSettings {
@@ -273,13 +286,42 @@ func (s *Server) reloadBackends() {
 		}
 	}
 
+	var newCD2Cli *cd2.Client
+	var newCD2BE *adapter.CD2Backend
+	cd2St := s.loadCD2Settings()
+	if cd2St.Enabled && strings.TrimSpace(cd2St.Address) != "" {
+		var pass, tok string
+		if cd2St.PasswordSealed != "" {
+			pass, _ = s.store.Unseal(cd2St.PasswordSealed)
+		}
+		if cd2St.APITokenSealed != "" {
+			tok, _ = s.store.Unseal(cd2St.APITokenSealed)
+		}
+		if c, err := cd2.NewClient(cd2.Config{
+			Address:       cd2St.Address,
+			Username:      cd2St.Username,
+			Password:      pass,
+			APIToken:      tok,
+			MinIntervalMs: cd2St.MinIntervalMs,
+		}); err == nil {
+			newCD2Cli = c
+			newCD2BE = adapter.NewCD2Backend(c, cd2St.RootPath)
+		}
+	}
+
 	s.mu.Lock()
+	oldCD2Cli := s.cd2Cli
 	s.localBE = localBE
+	s.cd2Cli = newCD2Cli
+	s.cd2BE = newCD2BE
 	s.p115Cli = cli
 	s.p115BE = p115BE
 	s.p115Source = p115Src
 	s.ocrClient = ocr.NewClient(st.OCRURL)
 	s.mu.Unlock()
+	if oldCD2Cli != nil {
+		_ = oldCD2Cli.Close()
+	}
 }
 
 func (s *Server) backendFor(kind string) (adapter.Backend, error) {
@@ -288,6 +330,11 @@ func (s *Server) backendFor(kind string) (adapter.Backend, error) {
 	switch kind {
 	case "local":
 		return s.localBE, nil
+	case "cd2":
+		if s.cd2BE == nil {
+			return nil, httpError("CD2_NOT_CONNECTED")
+		}
+		return s.cd2BE, nil
 	case "p115":
 		if s.p115BE == nil {
 			return nil, httpError("P115_NOT_CONNECTED")
@@ -322,6 +369,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/loom-bridge/sync", s.handleSyncLoomBridge)
 	mux.HandleFunc("GET /api/v1/loom-tasks", s.handleListLoomTasks)
 	mux.HandleFunc("POST /api/v1/loom-tasks/{id}/status", s.handleUpdateLoomTaskStatus)
+	mux.HandleFunc("POST /api/v1/loom-tasks/{id}/resolve-cd2", s.handleResolveLoomTaskCD2)
 
 	// Workbench: Directory Browse, Folder Policies & In-Memory Live Preview
 	mux.HandleFunc("GET /api/v1/browse", s.handleBrowse)
@@ -385,13 +433,17 @@ func (s *Server) Handler() http.Handler {
 	// External AI / Git / Text-Tree
 	mux.HandleFunc("POST /api/v1/external/export-snapshot", s.handleExportSnapshot)
 	mux.HandleFunc("POST /api/v1/external/import-tree", s.handleImportTextTree)
+	mux.HandleFunc("POST /api/v1/external/preview-tree", s.handlePreviewTextTree)
 	mux.HandleFunc("POST /api/v1/external/import-proposal", s.handleImportProposal)
 	mux.HandleFunc("POST /api/v1/external/decode-loom1", s.handleDecodeLOOM1)
 	mux.HandleFunc("POST /api/v1/external/git/push-tree", s.handleGitPushTree)
 	mux.HandleFunc("GET /api/v1/external/git/plans", s.handleGitListPlans)
 	mux.HandleFunc("POST /api/v1/external/git/pull-plan", s.handleGitPullPlan)
 
-	// Settings, Tokens, LibraryIndex
+	// CD2, Plugins, Settings, Tokens, LibraryIndex
+	mux.HandleFunc("POST /api/v1/cd2/test", s.handleTestCD2)
+	mux.HandleFunc("GET /api/v1/plugins", s.handleGetPlugins)
+	mux.HandleFunc("PUT /api/v1/plugins/{id}", s.handleSavePlugin)
 	mux.HandleFunc("GET /api/v1/settings", s.handleGetSettings)
 	mux.HandleFunc("PUT /api/v1/settings", s.handleSaveSettings)
 	mux.HandleFunc("GET /api/v1/tokens", s.handleListTokens)
@@ -495,6 +547,7 @@ func (s *Server) spaHandler() http.Handler {
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	p115Connected := s.p115Cli != nil
+	cd2Connected := s.cd2BE != nil
 	ocrOn := s.ocrClient != nil && s.ocrClient.Enabled()
 	s.mu.RUnlock()
 	govSt := s.p115Gov.Status(time.Now())
@@ -502,6 +555,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"ok":             true,
 		"service":        "loom-sorter",
 		"version":        s.cfg.Version,
+		"cd2_connected":  cd2Connected,
 		"p115_connected": p115Connected,
 		"p115_risk":      govSt,
 		"ocr_enabled":    ocrOn,
@@ -518,8 +572,10 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	loomSt, _ := s.handoff.FetchLoomStatus(r.Context())
 
 	st := s.loadAppSettings()
+	cd2St := s.loadCD2Settings()
 	localIdxCount, _ := s.store.CountLibraryIndex("local", st.LocalLibraryRoot)
 	p115IdxCount, _ := s.store.CountLibraryIndex("p115", st.P115LibraryRootCID)
+	cd2IdxCount, _ := s.store.CountLibraryIndex("cd2", cd2St.LibraryRoot)
 
 	draftCount := 0
 	for _, p := range plans {
@@ -534,20 +590,26 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	p115Connected := s.p115Cli != nil
 	p115Src := s.p115Source
+	cd2Connected := s.cd2BE != nil
 	s.mu.RUnlock()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"pending_plans":  draftCount,
-		"recent_plans":   plans,
-		"recent_runs":    runs,
-		"recent_handoff": inbox,
-		"sources_count":  len(sources),
-		"ruleset_ver":    ruleRec.Version,
-		"p115_connected": p115Connected,
-		"p115_source":    p115Src,
-		"p115_risk":      s.p115Gov.Status(time.Now()),
-		"loom_status":    loomSt,
-		"loom_bridge":    bridgeSt,
-		"library_index":  map[string]int{"local": localIdxCount, "p115": p115IdxCount},
+		"pending_plans":    draftCount,
+		"recent_plans":     plans,
+		"recent_runs":      runs,
+		"recent_handoff":   inbox,
+		"sources_count":    len(sources),
+		"ruleset_ver":      ruleRec.Version,
+		"cd2_connected":    cd2Connected,
+		"cd2_address":      cd2St.Address,
+		"cd2_root_path":    cd2St.RootPath,
+		"cd2_library_root": cd2St.LibraryRoot,
+		"p115_connected":   p115Connected,
+		"p115_source":      p115Src,
+		"p115_risk":        s.p115Gov.Status(time.Now()),
+		"loom_status":      loomSt,
+		"loom_bridge":      bridgeSt,
+		"library_index":    map[string]int{"local": localIdxCount, "p115": p115IdxCount, "cd2": cd2IdxCount},
+		"plugins":          s.loadPluginStates(),
 	})
 }
 
@@ -601,10 +663,12 @@ func (s *Server) handleClearLogs(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 	st := s.loadAppSettings()
+	cd2St := s.loadCD2Settings()
 	hc := s.loadHandoffConfig()
 	gc := s.loadGitConfig()
 	s.mu.RLock()
 	p115Src := s.p115Source
+	cd2Connected := s.cd2BE != nil
 	s.mu.RUnlock()
 	var bridgeSt loombridge.State
 	if s.bridge != nil {
@@ -614,6 +678,20 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"loom_bridge":     bridgeSt,
 		"sorter_data_dir": s.store.DataDir(),
+		"cd2": map[string]any{
+			"enabled":           cd2St.Enabled,
+			"connected":         cd2Connected,
+			"address":           cd2St.Address,
+			"username":          cd2St.Username,
+			"has_password":      cd2St.PasswordSealed != "",
+			"has_api_token":     cd2St.APITokenSealed != "",
+			"root_path":         cd2St.RootPath,
+			"library_root":      cd2St.LibraryRoot,
+			"p115_mount_prefix": cd2St.P115MountPrefix,
+			"loom_extract_path": cd2St.LoomExtractPath,
+			"loom_offline_path": cd2St.LoomOfflinePath,
+			"min_interval_ms":   cd2St.MinIntervalMs,
+		},
 		"app": map[string]any{
 			"local_media_root":      st.LocalMediaRoot,
 			"local_library_root":    st.LocalLibraryRoot,
@@ -646,6 +724,21 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 	var body struct {
+		CD2 *struct {
+			Enabled         bool   `json:"enabled"`
+			Address         string `json:"address"`
+			Username        string `json:"username"`
+			Password        string `json:"password"`
+			ClearPassword   bool   `json:"clear_password"`
+			APIToken        string `json:"api_token"`
+			ClearAPIToken   bool   `json:"clear_api_token"`
+			RootPath        string `json:"root_path"`
+			LibraryRoot     string `json:"library_root"`
+			P115MountPrefix string `json:"p115_mount_prefix"`
+			LoomExtractPath string `json:"loom_extract_path"`
+			LoomOfflinePath string `json:"loom_offline_path"`
+			MinIntervalMs   int    `json:"min_interval_ms"`
+		} `json:"cd2"`
 		App *struct {
 			LocalMediaRoot     string `json:"local_media_root"`
 			LocalLibraryRoot   string `json:"local_library_root"`
@@ -680,6 +773,55 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
+	}
+
+	if body.CD2 != nil {
+		cur := s.loadCD2Settings()
+		cur.Enabled = body.CD2.Enabled
+		cur.Address = strings.TrimSpace(body.CD2.Address)
+		cur.Username = strings.TrimSpace(body.CD2.Username)
+		if strings.TrimSpace(body.CD2.RootPath) != "" {
+			cur.RootPath = adapter.CleanCD2Path(body.CD2.RootPath)
+		}
+		if strings.TrimSpace(body.CD2.LibraryRoot) != "" {
+			cur.LibraryRoot = adapter.CleanCD2Path(body.CD2.LibraryRoot)
+		}
+		if strings.TrimSpace(body.CD2.P115MountPrefix) != "" {
+			cur.P115MountPrefix = adapter.CleanCD2Path(body.CD2.P115MountPrefix)
+		}
+		cur.LoomExtractPath = strings.TrimSpace(body.CD2.LoomExtractPath)
+		if cur.LoomExtractPath != "" {
+			cur.LoomExtractPath = adapter.CleanCD2Path(cur.LoomExtractPath)
+		}
+		cur.LoomOfflinePath = strings.TrimSpace(body.CD2.LoomOfflinePath)
+		if cur.LoomOfflinePath != "" {
+			cur.LoomOfflinePath = adapter.CleanCD2Path(cur.LoomOfflinePath)
+		}
+		if body.CD2.MinIntervalMs >= 50 && body.CD2.MinIntervalMs <= 10000 {
+			cur.MinIntervalMs = body.CD2.MinIntervalMs
+		}
+		if body.CD2.ClearPassword {
+			cur.PasswordSealed = ""
+		} else if body.CD2.Password != "" {
+			sealed, err := s.store.Seal(body.CD2.Password)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, "SEAL_ERROR", err.Error())
+				return
+			}
+			cur.PasswordSealed = sealed
+		}
+		if body.CD2.ClearAPIToken {
+			cur.APITokenSealed = ""
+		} else if strings.TrimSpace(body.CD2.APIToken) != "" {
+			sealed, err := s.store.Seal(strings.TrimSpace(body.CD2.APIToken))
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, "SEAL_ERROR", err.Error())
+				return
+			}
+			cur.APITokenSealed = sealed
+		}
+		_ = s.store.SetJSON("cd2_settings", cur)
+		s.reloadBackends()
 	}
 
 	if body.App != nil {
@@ -810,9 +952,12 @@ func (s *Server) handleSyncLibraryIndex(w http.ResponseWriter, r *http.Request) 
 	}
 	st := s.loadAppSettings()
 	if body.LibraryRoot == "" {
-		if body.Backend == "p115" {
+		switch body.Backend {
+		case "p115":
 			body.LibraryRoot = st.P115LibraryRootCID
-		} else {
+		case "cd2":
+			body.LibraryRoot = s.loadCD2Settings().LibraryRoot
+		default:
 			body.LibraryRoot = st.LocalLibraryRoot
 		}
 	}

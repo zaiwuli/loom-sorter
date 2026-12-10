@@ -167,8 +167,11 @@ func (e *Executor) RecoverInterruptedRuns(ctx context.Context, backends map[stri
 			resolvedPhase := "failed"
 			var actual *storage.JournalRef
 			var jErr *storage.JournalErr
-			if be != nil && ent.Dst.Parent != "" && ent.Dst.Name != "" && r.Backend == "local" {
+			if be != nil && ent.Dst.Parent != "" && ent.Dst.Name != "" && (r.Backend == "local" || r.Backend == "cd2") {
 				dstPath := filepath.Join(ent.Dst.Parent, ent.Dst.Name)
+				if r.Backend == "cd2" {
+					dstPath = path.Join(ent.Dst.Parent, ent.Dst.Name)
+				}
 				if _, exists, _ := be.Stat(ctx, storage.BackendRef{Path: dstPath}); exists {
 					resolvedPhase = "applied"
 					actual = &storage.JournalRef{Ref: dstPath, Parent: ent.Dst.Parent, Name: ent.Dst.Name}
@@ -290,8 +293,8 @@ func (e *Executor) Execute(ctx context.Context, plan storage.PlanRecord, be adap
 					run.PauseReason = ""
 				}
 			}
-			// Inter-wave sleep on 115 (S-SAF-11)
-			if currentWave > 0 && plan.Backend == "p115" && e.WaveSleep > 0 {
+			// Inter-wave sleep on 115 / CD2 cloud backends (S-SAF-11)
+			if currentWave > 0 && (plan.Backend == "p115" || plan.Backend == "cd2") && e.WaveSleep > 0 {
 				select {
 				case <-time.After(e.WaveSleep):
 				case <-ctx.Done():
@@ -522,8 +525,8 @@ func (e *Executor) executeOne(ctx context.Context, be adapter.Backend, libraryRo
 		return "applied", &res.Actual, nil
 
 	case "rmdir_empty":
-		if be.Kind() == "p115" {
-			// S-SAF-12: max 20 probes per batch + >= 650ms spacing on 115
+		if be.Kind() == "p115" || be.Kind() == "cd2" {
+			// S-SAF-12: max 20 probes per batch + >= 650ms spacing on 115/CD2
 			if *emptyProbes >= 20 {
 				return "skipped", nil, errors.New("EMPTY_CLEANUP_BATCH_LIMIT_20")
 			}

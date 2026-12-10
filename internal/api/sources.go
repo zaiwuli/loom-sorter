@@ -33,8 +33,8 @@ func (s *Server) handleSaveSource(w http.ResponseWriter, r *http.Request) {
 	if src.Kind == "" {
 		src.Kind = "manual"
 	}
-	if src.Backend != "local" && src.Backend != "p115" {
-		writeErr(w, http.StatusBadRequest, "INVALID_BACKEND", "backend 必须为 local 或 p115")
+	if src.Backend != "local" && src.Backend != "p115" && src.Backend != "cd2" {
+		writeErr(w, http.StatusBadRequest, "INVALID_BACKEND", "backend 必须为 local、p115 或 cd2")
 		return
 	}
 	if strings.TrimSpace(src.RootRef) == "" {
