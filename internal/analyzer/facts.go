@@ -18,7 +18,7 @@ var (
 	reYear     = regexp.MustCompile(`(?:^|[^\d])((?:19|20)\d{2})年?(?:[^\d]|$)`)
 	reMMDD     = regexp.MustCompile(`(?:^|[^\d])(0?[1-9]|1[0-2])[-./月](0?[1-9]|[12]\d|3[01])日?(?:[^\d]|$)`)
 
-	reDateShellDir = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
+	reDateShellDir = regexp.MustCompile(`^(?:\d{4}-\d{2}-\d{2}|\d{4}-\d{2}|\d{4}年?(?:\d{1,2}月)?)$`)
 	reCollection   = regexp.MustCompile(`(?i)(?:合集|全集|全\d+[集话]|Complete|S\d+\s*-\s*S\d+|Vol\.?\s*\d+\s*-\s*\d+)`)
 	reCreatorTag   = regexp.MustCompile(`#([\p{Han}A-Za-z0-9_]{2,24})`)
 	reTelegramID   = regexp.MustCompile(`^(?:5_\d{6,}|\d{5,})$`)

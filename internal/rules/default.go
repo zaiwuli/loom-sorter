@@ -1,6 +1,6 @@
 package rules
 
-// DefaultRuleSetYAML returns the built-in sorter.rules/v1 starter configuration matching §6.1.
+// DefaultRuleSetYAML returns the built-in sorter.rules/v1 starter configuration.
 func DefaultRuleSetYAML() string {
 	return `schema: sorter.rules/v1
 version: 1
@@ -23,8 +23,8 @@ protected_dirs:
 strong_scene_tags:
   - 酒店
   - 偷拍
-  - 探花
   - 民宿
+  - 监控
 media_extensions:
   video: [.mp4, .mkv, .avi, .mov, .wmv, .flv, .ts, .m2ts, .m4v, .rmvb, .webm, .mpg, .mpeg]
   image: [.jpg, .jpeg, .png, .webp, .gif, .bmp, .heic, .avif]
@@ -91,9 +91,57 @@ rules:
     action:
       type: quarantine
       subdir: '{quarantine_reason}'
+  - id: archive-author
+    tier: explicit
+    priority: 110
+    match:
+      all:
+        - media_type_in: [archive]
+        - name_contains_any: ['大神', '唐伯虎', '鱼哥', '山鸡岁月', '韦小宝', 'SIMAGE']
+    action:
+      type: move
+      target: '压缩包/大神与作者'
+    keep_name: true
+    auto_safe: true
+  - id: archive-hotel
+    tier: explicit
+    priority: 120
+    match:
+      all:
+        - media_type_in: [archive]
+        - name_contains_any: ['酒店', '偷拍', '民宿', '监控']
+    action:
+      type: move
+      target: '压缩包/酒店偷拍'
+    keep_name: true
+    auto_safe: true
+  - id: archive-leak
+    tier: explicit
+    priority: 130
+    match:
+      all:
+        - media_type_in: [archive]
+        - name_contains_any: ['泄密', '流出', '私拍']
+    action:
+      type: move
+      target: '压缩包/私拍泄密'
+    keep_name: true
+    auto_safe: true
+  - id: archive-tanhua
+    tier: explicit
+    priority: 140
+    match:
+      all:
+        - media_type_in: [archive]
+        - name_contains_any: ['探花', '约炮', '约拍']
+    action:
+      type: move
+      target: '压缩包/约拍探花'
+    keep_name: true
+    auto_safe: true
   - id: archive-files
     tier: explicit
-    priority: 200
+    priority: 190
     match:
       all:
         - media_type_in: [archive]
@@ -102,16 +150,106 @@ rules:
       target: '压缩包'
     keep_name: true
     auto_safe: true
+  - id: author-tangbohu
+    tier: explicit
+    priority: 210
+    match:
+      all:
+        - name_contains_any: ['唐伯虎']
+    action:
+      type: move
+      target: '专题与作者/唐伯虎'
+    auto_safe: true
+  - id: author-yuge
+    tier: explicit
+    priority: 220
+    match:
+      all:
+        - name_contains_any: ['鱼哥']
+    action:
+      type: move
+      target: '专题与作者/鱼哥'
+    auto_safe: true
+  - id: author-shanjisuiyue
+    tier: explicit
+    priority: 230
+    match:
+      all:
+        - name_contains_any: ['山鸡岁月']
+    action:
+      type: move
+      target: '专题与作者/山鸡岁月'
+    auto_safe: true
+  - id: author-weixiaobao
+    tier: explicit
+    priority: 240
+    match:
+      all:
+        - name_contains_any: ['韦小宝']
+    action:
+      type: move
+      target: '专题与作者/韦小宝'
+    auto_safe: true
+  - id: author-simage
+    tier: explicit
+    priority: 250
+    match:
+      all:
+        - name_contains_any: ['SIMAGE']
+    action:
+      type: move
+      target: '专题与作者/SIMAGE'
+    auto_safe: true
   - id: strong-date-tree
-    tier: pattern
-    priority: 400
+    tier: explicit
+    priority: 300
     match:
       all:
         - fact: date.strong_scene_tag
         - fact: date.has_year
     action:
       type: move
-      target: '日期归档/{date.y}年/{date.y}-{date.m|default:00}'
+      target: '日期归档/{date.y}年/{date.y}-{date.m|default:未标月份}'
+    auto_safe: true
+  - id: theme-leak
+    tier: explicit
+    priority: 320
+    match:
+      all:
+        - name_contains_any: ['私拍泄密', '泄密', '流出', '反差', '调教']
+    action:
+      type: move
+      target: '主题视频/私拍泄密'
+    auto_safe: true
+  - id: theme-tanhua
+    tier: explicit
+    priority: 330
+    match:
+      all:
+        - name_contains_any: ['探花约拍', '探花', '约炮', '约拍', '外围', '兼职', '高端']
+    action:
+      type: move
+      target: '主题视频/约拍探花'
+    auto_safe: true
+  - id: theme-selfie
+    tier: explicit
+    priority: 340
+    match:
+      all:
+        - name_contains_any: ['自拍', '人设', '网红', '福利姬', '推特', 'OnlyFans']
+    action:
+      type: move
+      target: '主题视频/其他自拍与散片'
+    auto_safe: true
+  - id: pure-gallery
+    tier: pattern
+    priority: 420
+    match:
+      all:
+        - fact: bundle.kind=pure_gallery
+    action:
+      type: move
+      target: '图集与套包/{date.y|default:未标日期}'
     auto_safe: true
   - id: date-tree
     tier: pattern
@@ -121,7 +259,7 @@ rules:
         - fact: date.has_year
     action:
       type: move
-      target: '按日期/{date.y}年/{date.y}-{date.m|default:00}'
+      target: '日期归档/{date.y}年/{date.y}-{date.m|default:未标月份}'
     auto_safe: true
   - id: date-mmdd-only
     tier: pattern
@@ -131,7 +269,7 @@ rules:
         - fact: date.only_mmdd
     action:
       type: move
-      target: '仅标注月日_无年份'
+      target: '日期归档/仅标注月日_无年份'
       review_required: true
   - id: series-group
     tier: pattern
@@ -141,7 +279,7 @@ rules:
         - fact: series.present
     action:
       type: group_series
-      target: '系列合集/{series_key}'
+      target: '专题与作者/{series_key}'
     auto_safe: true
   - id: fallback
     tier: fallback

@@ -27,13 +27,22 @@ func (s *Server) handleGetRules(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleSaveRules(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		BodyYAML string `json:"body_yaml"`
-		Summary  string `json:"summary"`
-		Author   string `json:"author"`
+		BodyYAML string         `json:"body_yaml"`
+		RuleSet  *rules.RuleSet `json:"ruleset"`
+		Summary  string         `json:"summary"`
+		Author   string         `json:"author"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
+	}
+	if strings.TrimSpace(body.BodyYAML) == "" && body.RuleSet != nil {
+		marshaled, err := body.RuleSet.MarshalYAML()
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "RULESET_INVALID", err.Error())
+			return
+		}
+		body.BodyYAML = marshaled
 	}
 	parsed, err := rules.ParseYAML(body.BodyYAML)
 	if err != nil {
