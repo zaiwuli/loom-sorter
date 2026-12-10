@@ -89,6 +89,9 @@ function connectSSE() {
       let payload = null
       try { payload = JSON.parse(evt.data) } catch {}
       loadOverview()
+      if (evName === 'loom.bridge' && payload?.data?.event === 'task_done' && payload?.data?.title) {
+        pushToast(`Loom 已完成：${payload.data.title}，已加入待整理列表`)
+      }
       workbenchRef.value?.onSSEEvent?.(evName, payload)
       pluginHubRef.value?.onSSEEvent?.(evName, payload)
       if (tab.value === 'records') {
@@ -177,7 +180,9 @@ onUnmounted(() => {
             <span class="w-2 h-2 rounded-full" :class="overview.cd2_connected ? 'bg-emerald-500' : 'bg-slate-400'" />
             <span>{{ overview.cd2_connected ? 'CD2 已连接' : 'CD2 未连接' }}</span>
           </span>
-          <span class="text-[11px] text-ink-muted">{{ overview.loom_bridge?.available ? 'Loom 已联动' : '独立模式' }}</span>
+          <span class="text-[11px] text-ink-muted">
+            {{ overview.loom_link?.enabled ? 'Loom 已互连' : overview.loom_bridge?.available ? 'Loom 已联动' : '未连 Loom' }}
+          </span>
         </div>
         <div class="flex items-center justify-between text-ink-muted">
           <span class="flex items-center gap-1.5">
@@ -227,6 +232,16 @@ onUnmounted(() => {
         </div>
 
         <div class="flex items-center gap-2 shrink-0">
+          <a
+            v-if="overview.loom_link?.enabled && overview.loom_link?.loom_url"
+            :href="overview.loom_link.loom_url"
+            target="_blank"
+            rel="noopener"
+            class="h-8 px-2.5 rounded-lg border border-accent/35 bg-accent/5 text-xs font-medium text-accent hover:bg-accent/10 flex items-center gap-1 transition-colors"
+          >
+            <LoomIcon name="link" :size="13" />
+            <span>打开 Loom ↗</span>
+          </a>
           <button
             type="button"
             class="md:hidden h-8 w-8 rounded-lg border border-subtle bg-surface flex items-center justify-center text-ink-secondary cursor-pointer"

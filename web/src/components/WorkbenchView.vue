@@ -493,7 +493,20 @@ function onSSEEvent(evName) {
 
 defineExpose({ onSSEEvent, loadTasks })
 
-onMounted(() => loadTasks(false))
+onMounted(async () => {
+  await loadTasks(false)
+  try {
+    const params = new URLSearchParams(window.location.search)
+    const jumpTaskId = Number(params.get('sort_task') || '0')
+    if (jumpTaskId > 0) {
+      const found = (tasksData.value?.items || []).find((t) => Number(t.id) === jumpTaskId)
+      if (found) {
+        window.history.replaceState({}, '', window.location.pathname)
+        await openTaskToSort(found, false)
+      }
+    }
+  } catch {}
+})
 </script>
 
 <template>
@@ -544,17 +557,25 @@ onMounted(() => loadTasks(false))
           <button
             type="button"
             class="h-9 px-4 rounded-xl bg-accent hover:bg-accent-hover text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+            @click="emit('open-config', 'p115_conn')"
+          >
+            <LoomIcon name="link" :size="14" />
+            <span>输入 Loom 地址一键配对</span>
+          </button>
+          <button
+            type="button"
+            class="h-9 px-4 rounded-xl border border-strong bg-surface hover:bg-subtle text-xs font-semibold text-ink flex items-center gap-1.5 cursor-pointer"
             @click="toggleFileBrowser"
           >
             <LoomIcon name="folder" :size="14" />
-            <span>直接通过 CD2 浏览 115 文件</span>
+            <span>通过 CD2 浏览 115 文件</span>
           </button>
           <button
             type="button"
             class="h-9 px-3.5 rounded-xl border border-subtle bg-surface hover:border-strong text-xs text-ink-secondary hover:text-ink cursor-pointer"
             @click="loadTasks(true)"
           >
-            重新检测 Loom
+            重新检测
           </button>
         </div>
       </section>

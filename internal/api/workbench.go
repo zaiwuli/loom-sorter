@@ -14,6 +14,7 @@ import (
 	"github.com/zaiwuli/loom-sorter/internal/adapter"
 	"github.com/zaiwuli/loom-sorter/internal/analyzer"
 	"github.com/zaiwuli/loom-sorter/internal/id"
+	"github.com/zaiwuli/loom-sorter/internal/loombridge"
 	"github.com/zaiwuli/loom-sorter/internal/planner"
 	"github.com/zaiwuli/loom-sorter/internal/scanner"
 	"github.com/zaiwuli/loom-sorter/internal/storage"
@@ -107,6 +108,9 @@ func (s *Server) activeLockedRefs(ctx context.Context, backend string) map[strin
 			locked[cid] = true
 		}
 	}
+	for _, cid := range s.fetchLinkedLoomLocks(ctx) {
+		locked[cid] = true
+	}
 	return locked
 }
 
@@ -199,8 +203,13 @@ func (s *Server) handleGetLoomBridge(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSyncLoomBridge(w http.ResponseWriter, r *http.Request) {
+	linkCfg := s.loadLoomLinkConfig()
+	pulled := 0
+	if linkCfg.Enabled && linkCfg.LoomURL != "" {
+		pulled = s.pullTasksFromLoomHTTP(r.Context(), linkCfg)
+	}
 	if s.bridge == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"available": false, "error": "桥接未初始化"})
+		writeJSON(w, http.StatusOK, map[string]any{"available": linkCfg.Enabled && linkCfg.LoomURL != "", "synced_http_tasks": pulled})
 		return
 	}
 	st := s.bridge.SyncNow(r.Context())
@@ -236,17 +245,18 @@ func (s *Server) handleListLoomTasks(w http.ResponseWriter, r *http.Request) {
 	p115Connected := s.p115Cli != nil
 	cd2Connected := s.cd2BE != nil
 	s.mu.RUnlock()
-	if s.bridge == nil {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"available":      false,
-			"error":          "桥接未初始化",
-			"p115_connected": p115Connected,
-			"cd2_connected":  cd2Connected,
-			"items":          []any{},
-		})
-		return
+	var br loombridge.State
+	if s.bridge != nil {
+		br, _ = s.bridge.SyncIfChanged(r.Context())
 	}
-	br, _ := s.bridge.SyncIfChanged(r.Context())
+	linkCfg := s.loadLoomLinkConfig()
+	if linkCfg.Enabled && linkCfg.LoomURL != "" && !br.Available {
+		_ = s.pullTasksFromLoomHTTP(r.Context(), linkCfg)
+	}
+	effMeta := s.effectiveLoomMeta(br, linkCfg)
+	allTasks := s.mergedLoomTasks(br)
+	available := br.Available || (linkCfg.Enabled && linkCfg.LoomURL != "")
+
 	states := s.loadLoomTaskStates()
 	cd2St := s.loadCD2Settings()
 	cidCache := s.loadCIDPathCache()
@@ -270,16 +280,16 @@ func (s *Server) handleListLoomTasks(w http.ResponseWriter, r *http.Request) {
 		SortedAt        string `json:"sorted_at,omitempty"`
 		CanSort         bool   `json:"can_sort"`
 	}
-	items := make([]taskItem, 0, len(br.AllTasks))
+	items := make([]taskItem, 0, len(allTasks))
 	stats := map[string]int{
-		"total":        len(br.AllTasks),
+		"total":        len(allTasks),
 		"pending_sort": 0,
 		"active":       0,
 		"sorted":       0,
 		"ignored":      0,
 		"failed":       0,
 	}
-	for _, t := range br.AllTasks {
+	for _, t := range allTasks {
 		key := fmt.Sprintf("%d", t.ID)
 		ss := states[key]
 		sortStatus := ss.SortStatus
@@ -288,7 +298,7 @@ func (s *Server) handleListLoomTasks(w http.ResponseWriter, r *http.Request) {
 		}
 		cd2Path, cd2Exact := "", false
 		if cd2Connected && t.ResolvedBackend != "local" {
-			cd2Path, cd2Exact = s.resolveLoomTaskCD2Static(t, br, cd2St, cidCache)
+			cd2Path, cd2Exact = s.resolveLoomTaskCD2Static(t, effMeta, cd2St, cidCache)
 		}
 		canSort := t.Status == "done" && (t.ResolvedBackend == "local" || p115Connected || cd2Connected)
 		switch t.Status {
@@ -328,8 +338,10 @@ func (s *Server) handleListLoomTasks(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"available":      br.Available,
+		"available":      available,
 		"db_path":        br.DBPath,
+		"loom_url":       linkCfg.LoomURL,
+		"link_enabled":   linkCfg.Enabled && linkCfg.LoomURL != "",
 		"error":          br.Error,
 		"last_synced_at": br.LastSyncedAt,
 		"p115_connected": p115Connected,
@@ -902,6 +914,7 @@ func (s *Server) handleWorkbenchExecute(w http.ResponseWriter, r *http.Request) 
 			SortStatus: "sorted",
 			LastPlanID: plan.ID,
 		})
+		s.notifyLoomTaskSorted(body.LoomTaskID, plan.ID)
 	}
 	s.logEvent("info", "workbench", fmt.Sprintf("工作台原地审批并启动计划 %s (%d 项操作)", plan.ID, len(plan.Operations)))
 

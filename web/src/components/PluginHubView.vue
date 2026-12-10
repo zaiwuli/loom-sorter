@@ -118,22 +118,24 @@ const groups = computed(() => {
         {
           id: 'p115_conn',
           icon: 'cloud',
-          title: '115 与 Loom 自动联动',
-          tag: br.available ? '自动借用' : '备用',
-          desc: '自动借用 Loom 的 115 登录信息和目录，无需重复配置 Cookie，带安全限速保护。',
+          title: '115 与 Loom 双向联动',
+          tag: ov.loom_link?.enabled ? '已互连' : br.available ? '共享目录' : '待配对',
+          desc: '输入 Loom 地址一键双向配对（或共享数据目录），解压完实时发指令到这边，点任务互跳。',
           statusText: circuitOpen
             ? '风控保护中'
-            : p115On
-              ? ov.p115_source === 'loom_bridge'
-                ? '已自动借用 Loom'
-                : '已连接 115'
-              : '等待连接 Loom',
-          statusTone: circuitOpen ? 'danger' : p115On ? 'ok' : 'neutral',
-          meta: p115QuotaText.value,
-          enabled: p115On,
+            : ov.loom_link?.enabled
+              ? `已互连 Loom`
+              : p115On
+                ? ov.p115_source === 'loom_bridge'
+                  ? '已自动借用 Loom'
+                  : '已连接 115'
+                : '点此输入地址配对',
+          statusTone: circuitOpen ? 'danger' : ov.loom_link?.enabled || p115On ? 'ok' : 'warn',
+          meta: ov.loom_link?.enabled && ov.loom_link?.loom_url ? `${ov.loom_link.loom_url} · ${p115QuotaText.value}` : p115QuotaText.value,
+          enabled: ov.loom_link?.enabled || p115On,
           toggleable: false,
-          primaryLabel: '查看状态',
-          primaryIcon: 'settings',
+          primaryLabel: '联动配对',
+          primaryIcon: 'link',
           secondaryLabel: ''
         }
       ]

@@ -69,9 +69,10 @@ type State struct {
 
 // Bridge performs read-only hot-sync against Loom's shared /data/loom.db and /data/secret.key.
 type Bridge struct {
-	loomDataDir  string
-	secretKeyHex string
-	onChange     func(prev, cur State)
+	loomDataDir   string
+	secretKeyHex  string
+	onChange      func(prev, cur State)
+	onTasksChange func(cur State)
 
 	mu      sync.RWMutex
 	state   State
@@ -88,6 +89,14 @@ func New(loomDataDir, loomSecretKeyHex string, onChange func(prev, cur State)) *
 			DBPath: filepath.Join(strings.TrimSpace(loomDataDir), "loom.db"),
 		},
 	}
+}
+
+// SetOnTasksChange registers a lightweight callback fired whenever Loom's task list changes
+// (without reloading backend connections).
+func (b *Bridge) SetOnTasksChange(fn func(cur State)) {
+	b.mu.Lock()
+	b.onTasksChange = fn
+	b.mu.Unlock()
 }
 
 // State returns the latest synced Loom state.
@@ -123,10 +132,13 @@ func (b *Bridge) SyncNow(ctx context.Context) State {
 	b.state = next
 	b.lastSig = sig
 	cb := b.onChange
+	tcb := b.onTasksChange
 	b.mu.Unlock()
 
 	if cb != nil && stateChanged(prev, next) {
 		cb(prev, next)
+	} else if tcb != nil && tasksChanged(prev.AllTasks, next.AllTasks) {
+		tcb(next)
 	}
 	return next
 }
@@ -158,6 +170,18 @@ func stateChanged(a, b State) bool {
 		a.LocalExtractOutput != b.LocalExtractOutput ||
 		a.CircuitOpen != b.CircuitOpen ||
 		a.CircuitUntilUnix != b.CircuitUntilUnix
+}
+
+func tasksChanged(a, b []LoomTask) bool {
+	if len(a) != len(b) {
+		return true
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID || a[i].Status != b[i].Status || a[i].Stage != b[i].Stage || a[i].UpdatedAt != b[i].UpdatedAt || a[i].TargetCID != b[i].TargetCID {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *Bridge) readOnce(ctx context.Context) State {

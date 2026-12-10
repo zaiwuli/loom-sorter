@@ -16,6 +16,19 @@ const saving = ref(false)
 const testingCD2 = ref(false)
 const cd2TestResult = ref(null)
 const syncingBridge = ref(false)
+const pairingLoom = ref(false)
+const pairResult = ref(null)
+
+const linkForm = ref({
+  enabled: false,
+  loom_url: '',
+  secret: '',
+  has_secret: false,
+  on_notify_mode: 'queue_only',
+  cloud_root_name: '',
+  extract_output_name: '',
+  last_paired_at: ''
+})
 
 const cd2AuthMode = ref('password') // password | token
 const cd2Form = ref({
@@ -46,9 +59,13 @@ const appForm = ref({
 async function load() {
   loading.value = true
   cd2TestResult.value = null
+  pairResult.value = null
   try {
-    const st = await api('/api/v1/settings')
+    const [st, lk] = await Promise.all([api('/api/v1/settings'), api('/api/v1/link')])
     bridge.value = st.loom_bridge || { available: false }
+    if (lk) {
+      linkForm.value = { ...linkForm.value, ...lk, secret: '' }
+    }
     if (st.cd2) {
       cd2Form.value = {
         ...cd2Form.value,
@@ -91,6 +108,32 @@ async function testCD2() {
   }
 }
 
+async function pairLoomNow() {
+  pairingLoom.value = true
+  pairResult.value = null
+  try {
+    const res = await api('/api/v1/link/pair', {
+      method: 'POST',
+      body: {
+        loom_url: linkForm.value.loom_url,
+        self_url: window.location.origin,
+        secret: linkForm.value.secret,
+        on_notify_mode: linkForm.value.on_notify_mode
+      }
+    })
+    pairResult.value = res
+    if (res.ok) {
+      linkForm.value.enabled = true
+      emit('toast', `已与 Loom 完成双向配对，同步了 ${res.synced_tasks || 0} 条任务`)
+      emit('saved')
+    }
+  } catch (e) {
+    pairResult.value = { ok: false, error: e.message }
+  } finally {
+    pairingLoom.value = false
+  }
+}
+
 async function save() {
   saving.value = true
   try {
@@ -116,8 +159,20 @@ async function save() {
       })
       emit('toast', 'CloudDrive2 连接设置已保存')
     } else {
-      await api('/api/v1/settings', { method: 'PUT', body: { app: appForm.value } })
-      emit('toast', '设置已保存')
+      await Promise.all([
+        api('/api/v1/settings', { method: 'PUT', body: { app: appForm.value } }),
+        api('/api/v1/link', {
+          method: 'PUT',
+          body: {
+            enabled: linkForm.value.enabled,
+            loom_url: linkForm.value.loom_url,
+            self_url: window.location.origin,
+            secret: linkForm.value.secret,
+            on_notify_mode: linkForm.value.on_notify_mode
+          }
+        })
+      ])
+      emit('toast', 'Loom 联动设置已保存')
     }
     emit('saved')
     emit('close')
@@ -245,13 +300,38 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
             </label>
 
             <label class="space-y-1">
-              <span class="font-medium text-ink-secondary">115 在 CD2 里的根目录</span>
-              <input v-model="cd2Form.root_path" placeholder="/115" class="w-full h-9 px-3 rounded-lg border border-subtle bg-surface font-mono" />
+              <span class="font-medium text-ink-secondary">115 在 CD2 里的挂载根目录</span>
+              <input v-model="cd2Form.root_path" placeholder="/open115 或 /115" class="w-full h-9 px-3 rounded-lg border border-subtle bg-surface font-mono" />
+              <span class="block text-[11px] text-ink-muted">你在 CD2 里看到的 115 顶层目录名</span>
             </label>
             <label class="space-y-1">
-              <span class="font-medium text-ink-secondary">整理后的文件放到哪里</span>
-              <input v-model="cd2Form.library_root" placeholder="/115/媒体库" class="w-full h-9 px-3 rounded-lg border border-subtle bg-surface font-mono" />
+              <span class="font-medium text-ink-secondary">整理后的成品总目录</span>
+              <input v-model="cd2Form.library_root" placeholder="/open115/媒体库" class="w-full h-9 px-3 rounded-lg border border-subtle bg-surface font-mono" />
+              <div class="flex flex-wrap gap-1.5 pt-0.5">
+                <button
+                  type="button"
+                  class="px-2 py-0.5 rounded bg-subtle hover:bg-accent/10 hover:text-accent text-[11px] cursor-pointer"
+                  @click="cd2Form.library_root = cd2Form.root_path || '/open115'"
+                >
+                  直接放在 115 根目录
+                </button>
+                <button
+                  v-if="bridge.available && bridge.cloud_root_name"
+                  type="button"
+                  class="px-2 py-0.5 rounded bg-accent/10 text-accent hover:bg-accent/15 text-[11px] cursor-pointer"
+                  @click="cd2Form.library_root = `${(cd2Form.root_path || '/open115').replace(/\/+$/, '')}/${bridge.cloud_root_name}`"
+                >
+                  同步用 Loom 根目录 ({{ bridge.cloud_root_name }})
+                </button>
+              </div>
             </label>
+            <div class="sm:col-span-2 rounded-lg bg-subtle/35 border border-subtle px-3 py-2 text-[11px] text-ink-secondary leading-relaxed">
+              <strong class="text-ink">举例说明：</strong>
+              如果某文件命中规则「归类到 <code class="font-mono text-ink">主题视频/私拍泄密</code>」，整理后它会被移动到：
+              <div class="font-mono text-accent mt-0.5 break-all">
+                {{ (cd2Form.library_root || cd2Form.root_path || '/open115').replace(/\/+$/, '') }}/主题视频/私拍泄密/文件名.mp4
+              </div>
+            </div>
           </div>
 
           <!-- Test Connection -->
@@ -300,8 +380,66 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
           </details>
         </template>
 
-        <!-- 2. 115 & Loom Auto-Borrow -->
+        <!-- 2. Loom Direct Link + Auto-Borrow -->
         <template v-else>
+          <!-- Direct HTTP Pairing with Loom -->
+          <div class="rounded-xl border border-accent/25 bg-accent/5 p-4 space-y-3">
+            <div class="flex items-center justify-between gap-2">
+              <div>
+                <div class="font-semibold text-ink">与 Loom 地址双向互连（推荐）</div>
+                <div class="text-[11px] text-ink-muted mt-0.5">填 Loom 地址点一键配对，两边立刻打通：解压完实时发指令、任务一键互跳、整理完回传状态</div>
+              </div>
+              <span v-if="linkForm.enabled && linkForm.loom_url" class="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[11px] font-medium shrink-0">
+                已互连
+              </span>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <label class="space-y-1 sm:col-span-2">
+                <span class="font-medium text-ink-secondary">Loom 访问地址</span>
+                <div class="flex gap-2">
+                  <input
+                    v-model="linkForm.loom_url"
+                    placeholder="例如 http://192.168.1.10:5656"
+                    class="flex-1 h-9 px-3 rounded-lg border border-subtle bg-surface font-mono"
+                  />
+                  <button
+                    type="button"
+                    :disabled="pairingLoom"
+                    class="h-9 px-4 rounded-lg bg-accent hover:bg-accent-hover text-white font-semibold cursor-pointer disabled:opacity-50 shrink-0"
+                    @click="pairLoomNow"
+                  >
+                    {{ pairingLoom ? '配对中...' : '一键配对' }}
+                  </button>
+                </div>
+              </label>
+
+              <label class="space-y-1">
+                <span class="font-medium text-ink-secondary">收到 Loom 解压完成指令后</span>
+                <select v-model="linkForm.on_notify_mode" class="w-full h-9 px-2.5 rounded-lg border border-subtle bg-surface">
+                  <option value="queue_only">仅加入待整理提醒（默认 · 0 请求最防风控）</option>
+                  <option value="auto_preview">自动走 CD2 生成预览草稿（不动文件）</option>
+                  <option value="auto_safe">安全小批量自动整理（≤50项无冲突）</option>
+                </select>
+              </label>
+
+              <label class="space-y-1">
+                <span class="font-medium text-ink-secondary">配对码 {{ linkForm.has_secret ? '（已设置）' : '（选填，局域网可留空）' }}</span>
+                <input v-model="linkForm.secret" type="password" placeholder="两边填一样的或都留空" class="w-full h-9 px-3 rounded-lg border border-subtle bg-surface" />
+              </label>
+            </div>
+
+            <div v-if="pairResult" class="p-2.5 rounded-lg border text-xs" :class="pairResult.ok ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300' : 'border-red-500/30 bg-red-500/10 text-red-600'">
+              <template v-if="pairResult.ok">
+                配对成功！已同步 {{ pairResult.synced_tasks || 0 }} 条 Loom 任务
+                <span v-if="pairResult.extract_output_name"> · 解压目录：{{ pairResult.extract_output_name }}</span>
+              </template>
+              <template v-else>
+                配对失败：{{ pairResult.error }}
+              </template>
+            </div>
+          </div>
+
           <div class="rounded-xl border p-4 space-y-2.5" :class="bridge.available ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-subtle bg-subtle/25'">
             <div class="flex items-center justify-between gap-2">
               <div class="flex items-center gap-2">

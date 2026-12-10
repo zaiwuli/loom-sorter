@@ -109,6 +109,16 @@ func NewServer(cfg config.Config, store *storage.Store, webFS fs.FS) (*Server, e
 	s.bridge = loombridge.New(cfg.EffectiveLoomDataDir(), cfg.LoomSecretKey, func(_, cur loombridge.State) {
 		s.applyLoomBridgeState(cur)
 	})
+	s.bridge.SetOnTasksChange(func(cur loombridge.State) {
+		if s.bus != nil {
+			s.bus.Publish("loom.bridge", map[string]any{
+				"available":         cur.Available,
+				"has_p115_cookie":   cur.HasP115Cookie,
+				"circuit_open":      cur.CircuitOpen,
+				"active_task_count": cur.ActiveTaskCount,
+			})
+		}
+	})
 	initBridge := s.bridge.SyncNow(context.Background())
 	s.applyLoomBridgeState(initBridge)
 	s.reloadBackends()
@@ -208,7 +218,7 @@ func (s *Server) loadGitConfig() external.GitConfig {
 }
 
 func (s *Server) loomBridgeSyncLoop() {
-	ticker := time.NewTicker(10 * time.Second)
+	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
@@ -371,6 +381,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/loom-tasks/{id}/status", s.handleUpdateLoomTaskStatus)
 	mux.HandleFunc("POST /api/v1/loom-tasks/{id}/resolve-cd2", s.handleResolveLoomTaskCD2)
 
+	// Bidirectional HTTP Link with Loom
+	mux.HandleFunc("GET /api/v1/link", s.handleGetLink)
+	mux.HandleFunc("PUT /api/v1/link", s.handleSaveLink)
+	mux.HandleFunc("POST /api/v1/link/pair", s.handlePairWithLoom)
+	mux.HandleFunc("POST /api/v1/link/handshake", s.handleLinkHandshake)
+	mux.HandleFunc("POST /api/v1/link/notify", s.handleLinkNotify)
+
 	// Workbench: Directory Browse, Folder Policies & In-Memory Live Preview
 	mux.HandleFunc("GET /api/v1/browse", s.handleBrowse)
 	mux.HandleFunc("GET /api/v1/folder-policies", s.handleListFolderPolicies)
@@ -475,7 +492,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if r.URL.Path == "/api/v1/health" || r.URL.Path == "/api/v1/handoff/webhook" {
+		if r.URL.Path == "/api/v1/health" || r.URL.Path == "/api/v1/handoff/webhook" || r.URL.Path == "/api/v1/link/handshake" || r.URL.Path == "/api/v1/link/notify" {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -592,6 +609,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	p115Src := s.p115Source
 	cd2Connected := s.cd2BE != nil
 	s.mu.RUnlock()
+	linkCfg := s.loadLoomLinkConfig()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"pending_plans":    draftCount,
 		"recent_plans":     plans,
@@ -608,8 +626,17 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"p115_risk":        s.p115Gov.Status(time.Now()),
 		"loom_status":      loomSt,
 		"loom_bridge":      bridgeSt,
-		"library_index":    map[string]int{"local": localIdxCount, "p115": p115IdxCount, "cd2": cd2IdxCount},
-		"plugins":          s.loadPluginStates(),
+		"loom_link": map[string]any{
+			"enabled":             linkCfg.Enabled,
+			"loom_url":            linkCfg.LoomURL,
+			"on_notify_mode":      linkCfg.OnNotifyMode,
+			"cloud_root_name":     linkCfg.CloudRootName,
+			"extract_output_name": linkCfg.ExtractOutputName,
+			"last_paired_at":      linkCfg.LastPairedAt,
+			"last_notify_at":      linkCfg.LastNotifyAt,
+		},
+		"library_index": map[string]int{"local": localIdxCount, "p115": p115IdxCount, "cd2": cd2IdxCount},
+		"plugins":       s.loadPluginStates(),
 	})
 }
 

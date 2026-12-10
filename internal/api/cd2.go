@@ -416,15 +416,17 @@ func (s *Server) handleResolveLoomTaskCD2(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusBadRequest, "TASK_ID_REQUIRED", "缺少任务 ID")
 		return
 	}
-	if s.bridge == nil {
-		writeErr(w, http.StatusBadRequest, "LOOM_BRIDGE_UNAVAILABLE", "未检测到 Loom 桥接")
-		return
+	var br loombridge.State
+	if s.bridge != nil {
+		br, _ = s.bridge.SyncIfChanged(r.Context())
 	}
-	br, _ := s.bridge.SyncIfChanged(r.Context())
+	linkCfg := s.loadLoomLinkConfig()
+	br = s.effectiveLoomMeta(br, linkCfg)
+	allTasks := s.mergedLoomTasks(br)
 	var task *loombridge.LoomTask
-	for i := range br.AllTasks {
-		if fmt.Sprintf("%d", br.AllTasks[i].ID) == taskID {
-			cp := br.AllTasks[i]
+	for i := range allTasks {
+		if fmt.Sprintf("%d", allTasks[i].ID) == taskID {
+			cp := allTasks[i]
 			task = &cp
 			break
 		}
@@ -512,24 +514,45 @@ func (s *Server) handleResolveLoomTaskCD2(w http.ResponseWriter, r *http.Request
 		titleNorm = strings.TrimSuffix(titleNorm, ext)
 	}
 	if titleNorm != "" {
-		if entries, err := cd2BE.ListDir(r.Context(), storage.BackendRef{Path: baseDir}); err == nil {
+		matchEntry := func(entries []adapter.Entry) (adapter.Entry, bool) {
 			for _, e := range entries {
 				if e.Kind != "dir" {
 					continue
 				}
 				eNorm := strings.ToLower(strings.TrimSpace(e.Name))
 				if eNorm == titleNorm || strings.Contains(eNorm, titleNorm) || strings.Contains(titleNorm, eNorm) {
-					if cid != "" && cid != "0" {
-						s.saveCIDPathCacheEntry(cid, e.BackendRef.Path)
-					}
-					writeJSON(w, http.StatusOK, map[string]any{
-						"backend": "cd2",
-						"ref":     e.BackendRef.Path,
-						"exact":   true,
-						"source":  "cd2_title_match",
-					})
-					return
+					return e, true
 				}
+			}
+			return adapter.Entry{}, false
+		}
+		// First check CD2 cache (0 upstream 115 calls); if brand-new Loom extract isn't cached yet, refresh just this 1 parent folder once.
+		if entries, err := cd2BE.ListDir(r.Context(), storage.BackendRef{Path: baseDir}); err == nil {
+			if e, ok := matchEntry(entries); ok {
+				if cid != "" && cid != "0" {
+					s.saveCIDPathCacheEntry(cid, e.BackendRef.Path)
+				}
+				writeJSON(w, http.StatusOK, map[string]any{
+					"backend": "cd2",
+					"ref":     e.BackendRef.Path,
+					"exact":   true,
+					"source":  "cd2_title_match",
+				})
+				return
+			}
+		}
+		if entries, err := cd2BE.ListDirWithOptions(r.Context(), storage.BackendRef{Path: baseDir}, true); err == nil {
+			if e, ok := matchEntry(entries); ok {
+				if cid != "" && cid != "0" {
+					s.saveCIDPathCacheEntry(cid, e.BackendRef.Path)
+				}
+				writeJSON(w, http.StatusOK, map[string]any{
+					"backend": "cd2",
+					"ref":     e.BackendRef.Path,
+					"exact":   true,
+					"source":  "cd2_title_match_fresh",
+				})
+				return
 			}
 		}
 	}
