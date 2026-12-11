@@ -2,11 +2,7 @@ package loombridge
 
 import (
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
 	"database/sql"
-	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,9 +39,6 @@ type State struct {
 	DBPath             string     `json:"db_path"`
 	Error              string     `json:"error,omitempty"`
 	LastSyncedAt       string     `json:"last_synced_at,omitempty"`
-	P115Cookie         string     `json:"-"`
-	HasP115Cookie      bool       `json:"has_p115_cookie"`
-	CookieDecryptError string     `json:"cookie_decrypt_error,omitempty"`
 	CloudRootCID       string     `json:"cloud_root_cid,omitempty"`
 	CloudRootName      string     `json:"cloud_root_name,omitempty"`
 	OfflineCID         string     `json:"offline_cid,omitempty"`
@@ -67,10 +60,9 @@ type State struct {
 	AllTasks           []LoomTask `json:"all_tasks,omitempty"`
 }
 
-// Bridge performs read-only hot-sync against Loom's shared /data/loom.db and /data/secret.key.
+// Bridge performs read-only hot-sync against Loom's shared /data/loom.db.
 type Bridge struct {
 	loomDataDir   string
-	secretKeyHex  string
 	onChange      func(prev, cur State)
 	onTasksChange func(cur State)
 
@@ -80,11 +72,10 @@ type Bridge struct {
 }
 
 // New creates a read-only Loom bridge targeting loomDataDir.
-func New(loomDataDir, loomSecretKeyHex string, onChange func(prev, cur State)) *Bridge {
+func New(loomDataDir string, onChange func(prev, cur State)) *Bridge {
 	return &Bridge{
-		loomDataDir:  strings.TrimSpace(loomDataDir),
-		secretKeyHex: strings.TrimSpace(loomSecretKeyHex),
-		onChange:     onChange,
+		loomDataDir: strings.TrimSpace(loomDataDir),
+		onChange:    onChange,
 		state: State{
 			DBPath: filepath.Join(strings.TrimSpace(loomDataDir), "loom.db"),
 		},
@@ -162,7 +153,6 @@ func (b *Bridge) fileSignature() string {
 
 func stateChanged(a, b State) bool {
 	return a.Available != b.Available ||
-		a.P115Cookie != b.P115Cookie ||
 		a.CloudRootCID != b.CloudRootCID ||
 		a.ExtractOutputCID != b.ExtractOutputCID ||
 		a.OriginalArchiveCID != b.OriginalArchiveCID ||
@@ -219,12 +209,7 @@ func (b *Bridge) readOnce(ctx context.Context) State {
 	}
 	st.Available = true
 
-	aead, keyErr := loadLoomAEAD(filepath.Join(b.loomDataDir, "secret.key"), b.secretKeyHex)
-
 	var p115Cfg struct {
-		Cookie        string `json:"cookie"`
-		CookieSealed  string `json:"cookie_sealed"`
-		HasCookie     bool   `json:"has_cookie"`
 		CloudRootCID  string `json:"cloud_root_cid"`
 		CloudRootName string `json:"cloud_root_name"`
 		OfflineCID    string `json:"offline_cid"`
@@ -235,18 +220,6 @@ func (b *Bridge) readOnce(ctx context.Context) State {
 		st.CloudRootName = strings.TrimSpace(p115Cfg.CloudRootName)
 		st.OfflineCID = strings.TrimSpace(p115Cfg.OfflineCID)
 		st.OfflineName = strings.TrimSpace(p115Cfg.OfflineName)
-		if strings.TrimSpace(p115Cfg.CookieSealed) != "" {
-			if keyErr != nil {
-				st.CookieDecryptError = keyErr.Error()
-			} else if plain, decErr := openAESGCM(aead, p115Cfg.CookieSealed); decErr != nil {
-				st.CookieDecryptError = "Cookie 解密失败: " + decErr.Error()
-			} else {
-				st.P115Cookie = strings.TrimSpace(plain)
-			}
-		} else if strings.TrimSpace(p115Cfg.Cookie) != "" {
-			st.P115Cookie = strings.TrimSpace(p115Cfg.Cookie)
-		}
-		st.HasP115Cookie = st.P115Cookie != ""
 	}
 
 	var unpackCfg struct {
@@ -509,43 +482,3 @@ func resolveLocalAliasPath(ref string, st State) string {
 	return ""
 }
 
-func loadLoomAEAD(keyPath, overrideHex string) (cipher.AEAD, error) {
-	var hexStr string
-	if strings.TrimSpace(overrideHex) != "" {
-		hexStr = strings.TrimSpace(overrideHex)
-	} else {
-		data, err := os.ReadFile(keyPath)
-		if err != nil {
-			return nil, fmt.Errorf("读取 Loom secret.key 失败: %w", err)
-		}
-		hexStr = strings.TrimSpace(string(data))
-	}
-	raw, err := hex.DecodeString(hexStr)
-	if err != nil || len(raw) != 32 {
-		return nil, errors.New("Loom secret.key 格式无效（需为 64 位十六进制）")
-	}
-	block, err := aes.NewCipher(raw)
-	if err != nil {
-		return nil, err
-	}
-	return cipher.NewGCM(block)
-}
-
-func openAESGCM(aead cipher.AEAD, encoded string) (string, error) {
-	if aead == nil {
-		return "", errors.New("sealer unavailable")
-	}
-	data, err := base64.StdEncoding.DecodeString(strings.TrimSpace(encoded))
-	if err != nil {
-		return "", err
-	}
-	ns := aead.NonceSize()
-	if len(data) < ns {
-		return "", errors.New("ciphertext too short")
-	}
-	pt, err := aead.Open(nil, data[:ns], data[ns:], nil)
-	if err != nil {
-		return "", err
-	}
-	return string(pt), nil
-}

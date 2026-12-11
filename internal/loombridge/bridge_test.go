@@ -2,15 +2,8 @@ package loombridge
 
 import (
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/rand"
 	"database/sql"
-	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
-	"io"
-	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -18,33 +11,8 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-func sealLikeLoom(t *testing.T, keyBytes []byte, plaintext string) string {
-	t.Helper()
-	block, err := aes.NewCipher(keyBytes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		t.Fatal(err)
-	}
-	nonce := make([]byte, gcm.NonceSize())
-	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		t.Fatal(err)
-	}
-	ct := gcm.Seal(nonce, nonce, []byte(plaintext), nil)
-	return base64.StdEncoding.EncodeToString(ct)
-}
-
-func TestBridgeReadOnlySyncAndDecrypt(t *testing.T) {
+func TestBridgeReadOnlySync(t *testing.T) {
 	dir := t.TempDir()
-	keyBytes := make([]byte, 32)
-	for i := range keyBytes {
-		keyBytes[i] = byte(i + 1)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "secret.key"), []byte(hex.EncodeToString(keyBytes)+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 
 	dbPath := filepath.Join(dir, "loom.db")
 	db, err := sql.Open("sqlite", dbPath)
@@ -80,10 +48,7 @@ func TestBridgeReadOnlySyncAndDecrypt(t *testing.T) {
 		}
 	}
 
-	sealedCookie := sealLikeLoom(t, keyBytes, "UID=100; CID=200; SEID=300")
 	setKV("p115_config", map[string]any{
-		"cookie_sealed":   sealedCookie,
-		"has_cookie":      true,
 		"cloud_root_cid":  "1001",
 		"cloud_root_name": "媒体库",
 		"offline_cid":     "1002",
@@ -110,14 +75,11 @@ func TestBridgeReadOnlySyncAndDecrypt(t *testing.T) {
 		('extract', 'done-pack', 'done', 'done', 'ok', '2001', ?, ?)`, now, now, now-10, now-5)
 
 	changedCalls := 0
-	br := New(dir, "", func(prev, cur State) { changedCalls++ })
+	br := New(dir, func(prev, cur State) { changedCalls++ })
 	st := br.SyncNow(context.Background())
 
 	if !st.Available {
 		t.Fatalf("expected Available=true, err=%s", st.Error)
-	}
-	if st.P115Cookie != "UID=100; CID=200; SEID=300" || !st.HasP115Cookie {
-		t.Fatalf("unexpected cookie: %q (err=%s)", st.P115Cookie, st.CookieDecryptError)
 	}
 	if st.CloudRootCID != "1001" || st.ExtractOutputCID != "2001" || st.OriginalArchiveCID != "2002" {
 		t.Fatalf("unexpected CIDs: %+v", st)
