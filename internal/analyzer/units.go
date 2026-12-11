@@ -37,7 +37,6 @@ type AnalyzeOptions struct {
 	PinnedKeys     map[string]bool
 	CollectionKeys map[string]bool
 	FolderPolicies map[string]string // folder_key (stable_key / fid / rel_path / path) -> KEEP_WHOLE | UNPACK | STAGING
-	OCRSummaries   map[string]string // item_id -> ocr_summary
 }
 
 // Analyze runs the deterministic top-down organizing unit resolution algorithm (§6.3) over snap.
@@ -325,7 +324,6 @@ func resolveLooseFiles(files []storage.SnapshotItem, ancestors []storage.DirNode
 			BundleKind:     bKind,
 			Duplicate:      dupFact,
 			Pinned:         opts.PinnedKeys[f.StableKey],
-			OCRSummary:     opts.OCRSummaries[f.ItemID],
 			SidecarItemIDs: attachedSidecars[f.ItemID],
 		})
 	}
@@ -365,7 +363,6 @@ func buildDirUnit(d storage.SnapshotItem, ancestors []storage.DirNode, rs *rules
 		EmptyDir:      empty,
 		Locked:        locked,
 		Pinned:        opts.PinnedKeys[d.StableKey],
-		OCRSummary:    opts.OCRSummaries[d.ItemID],
 		MemberItemIDs: memberIDs,
 	}
 }

@@ -39,7 +39,6 @@ type UnitFacts struct {
 	Protected      bool           `json:"protected,omitempty"`
 	Pinned         bool           `json:"pinned,omitempty"`
 	FolderPolicy   string         `json:"folder_policy,omitempty"` // KEEP_WHOLE | UNPACK | STAGING
-	OCRSummary     string         `json:"ocr_summary,omitempty"`
 	MemberItemIDs  []string       `json:"member_item_ids,omitempty"`
 	SidecarItemIDs []string       `json:"sidecar_item_ids,omitempty"`
 }
