@@ -14,7 +14,6 @@ func TestSettingsPartialUpdatePreservesSiblingFields(t *testing.T) {
 	// Seed app + cd2 settings via a full save first.
 	seed := doReq(t, h, http.MethodPut, "/api/v1/settings", map[string]any{
 		"app": map[string]any{
-			"ocr_url":               "http://ocr:8080",
 			"local_media_root":      "/media",
 			"p115_library_root_cid": "1001",
 			"trash_retention_days":  30,
@@ -35,7 +34,7 @@ func TestSettingsPartialUpdatePreservesSiblingFields(t *testing.T) {
 	}
 
 	// Partial app update (notify toggle only, as the UI now sends) must not
-	// wipe ocr_url.
+	// wipe sibling fields like p115_library_root_cid.
 	partial := doReq(t, h, http.MethodPut, "/api/v1/settings", map[string]any{
 		"app": map[string]any{"notify_via_loom": false},
 	})
@@ -43,8 +42,8 @@ func TestSettingsPartialUpdatePreservesSiblingFields(t *testing.T) {
 		t.Fatalf("partial app save failed: %d %s", partial.Code, partial.Body.String())
 	}
 	st := srv.loadAppSettings()
-	if st.OCRURL != "http://ocr:8080" {
-		t.Fatalf("ocr_url wiped by partial update: %q", st.OCRURL)
+	if st.P115LibraryRootCID != "1001" {
+		t.Fatalf("p115_library_root_cid wiped by partial update: %q", st.P115LibraryRootCID)
 	}
 	if st.NotifyViaLoom == nil || *st.NotifyViaLoom {
 		t.Fatalf("notify_via_loom should be false after explicit save")

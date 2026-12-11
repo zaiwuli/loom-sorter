@@ -13,13 +13,11 @@ type Config struct {
 	DataDir            string // Shared /data root (also where Loom's loom.db & secret.key live)
 	SorterDataDir      string // Isolated Sorter state dir (default: <DataDir>/sorter)
 	LoomDataDir        string // Loom /data dir for read-only bridge (default: <DataDir> or <DataDir>/loom)
-	LoomSecretKey      string // Optional LOOM_SECRET_KEY hex override for decrypting loom.db
 	MediaRoot          string
 	WorkDir            string
 	HandoffDir         string
 	LoomURL            string
 	LoomToken          string
-	OCRURL             string
 	SecretKey          string
 	P115HourlyLimit    int
 	P115DailyLimit     int
@@ -67,7 +65,6 @@ func Load() Config {
 	}
 
 	loomDataDir := resolveLoomDataDir(baseDataDir)
-	loomSecret := firstEnv("LOOM_SECRET_KEY", "ZHIJI_SECRET_KEY")
 
 	workDir := firstEnv("SORTER_WORK_DIR", "LOOM_WORK_DIR", "ZHIJI_WORK_DIR")
 	if workDir == "" {
@@ -104,13 +101,11 @@ func Load() Config {
 		DataDir:            baseDataDir,
 		SorterDataDir:      sorterDataDir,
 		LoomDataDir:        loomDataDir,
-		LoomSecretKey:      loomSecret,
 		MediaRoot:          filepath.Clean(mediaRoot),
 		WorkDir:            filepath.Clean(workDir),
 		HandoffDir:         handoffDir,
 		LoomURL:            strings.TrimRight(strings.TrimSpace(os.Getenv("SORTER_LOOM_URL")), "/"),
 		LoomToken:          strings.TrimSpace(os.Getenv("SORTER_LOOM_TOKEN")),
-		OCRURL:             strings.TrimRight(strings.TrimSpace(os.Getenv("SORTER_OCR_URL")), "/"),
 		SecretKey:          strings.TrimSpace(os.Getenv("SORTER_SECRET_KEY")),
 		P115HourlyLimit:    hourly,
 		P115DailyLimit:     daily,

@@ -20,26 +20,11 @@ services:
       # - SORTER_LOOM_TOKEN=
       # 115 budget/circuit are owned by Loom (single governor). Sorter traffic
       # is counted inside LOOM_P115_HOURLY_LIMIT / LOOM_P115_DAILY_LIMIT there.
-      # Optional OCR sidecar: http://sorter-ocr:8080
-      - SORTER_OCR_URL=
     volumes:
       # Share Loom's /data directory directly: Sorter isolates its own DB & secret.key into /data/sorter/
-      # and hot-syncs 115 Cookie, CIDs, local paths, circuit state & tasks read-only from /data/loom.db
+      # and hot-syncs CIDs, local paths, circuit state & tasks read-only from /data/loom.db
       - ./data:/data
       # Share the same /media volume as Loom (or mount your NAS media library directly)
       - /path/to/media:/media
       # Optional read-only mount of Loom's handoff directory for same-host consumption
       - /path/to/loom-work/.loom-handoff:/work/.loom-handoff:ro
-
-  sorter-ocr:
-    build: ./services/ocr
-    image: ghcr.io/zaiwuli/loom-sorter-ocr:latest
-    container_name: sorter-ocr
-    profiles: ["ocr"]
-    restart: unless-stopped
-    environment:
-      - OCR_IDLE_UNLOAD_SEC=300
-    deploy:
-      resources:
-        limits:
-          memory: 1G
