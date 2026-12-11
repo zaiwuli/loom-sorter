@@ -1,7 +1,7 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { api } from '../api'
-import LoomIcon from './LoomIcon.vue'
+import PluginIcon from './PluginIcon.vue'
 
 const props = defineProps({
   open: { type: Boolean, default: false }
@@ -108,7 +108,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
           class="h-8 w-8 rounded-lg border border-subtle bg-surface flex items-center justify-center text-ink-muted hover:text-ink cursor-pointer"
           @click="emit('close')"
         >
-          <LoomIcon name="close" :size="15" />
+          <PluginIcon icon="x" class="w-4 h-4" />
         </button>
       </div>
 
@@ -117,7 +117,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
         <div class="rounded-xl border border-subtle p-4 space-y-3 bg-subtle/20">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <label class="inline-flex items-center gap-2 h-8 px-3 rounded-lg border border-subtle bg-surface text-xs font-medium text-ink hover:border-strong cursor-pointer">
-              <LoomIcon name="upload" :size="13" />
+              <PluginIcon icon="upload" class="w-3.5 h-3.5" />
               <span>{{ fileName ? `已选: ${fileName}` : '选择 115 导出的 .txt 目录树文件' }}</span>
               <input type="file" accept=".txt,.log,.text" class="hidden" @change="onPickFile" />
             </label>
@@ -135,7 +135,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
               class="h-9 px-4 rounded-lg bg-accent hover:bg-accent-hover text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
               @click="runOfflinePreview"
             >
-              <LoomIcon name="eye" :size="14" />
+              <PluginIcon icon="eye" class="w-3.5 h-3.5" />
               <span>{{ loading ? '正在离线分析...' : '零请求离线预览' }}</span>
             </button>
           </div>
@@ -164,8 +164,8 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
                 @click="toggleNode(node.target_dir)"
               >
                 <div class="flex items-center gap-2 min-w-0">
-                  <LoomIcon :name="expanded[node.target_dir] ? 'chevron-down' : 'chevron-right'" :size="14" class="text-ink-muted" />
-                  <LoomIcon name="folder" :size="14" class="text-accent" />
+                  <PluginIcon :icon="expanded[node.target_dir] ? 'chevronDown' : 'chevronRight'" class="w-3.5 h-3.5 text-ink-muted" />
+                  <PluginIcon icon="folder" class="w-3.5 h-3.5 text-accent" />
                   <span class="text-xs font-semibold font-mono text-ink truncate">{{ node.target_dir }}</span>
                 </div>
                 <span class="text-[11px] font-mono text-ink-muted num-tabular">{{ node.count }} 项</span>

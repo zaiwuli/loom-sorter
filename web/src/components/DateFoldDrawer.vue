@@ -1,7 +1,7 @@
 <script setup>
 import { ref, watch, onMounted, onUnmounted } from 'vue'
 import { api, fmtTime } from '../api'
-import LoomIcon from './LoomIcon.vue'
+import PluginIcon from './PluginIcon.vue'
 
 const props = defineProps({
   open: { type: Boolean, default: false }
@@ -12,8 +12,9 @@ const emit = defineEmits(['close', 'toast', 'open-records'])
 const snapshots = ref([])
 const loading = ref(false)
 const selectedSnapshotId = ref('')
-const recentDays = ref(30)
-const targetPrefix = ref('')
+const keepDays = ref(30)
+const archiveTitle = ref('归档日期')
+const foldMode = ref('local')
 const building = ref(false)
 const createdPlan = ref(null)
 
@@ -44,13 +45,14 @@ async function buildFoldPlan() {
       body: {
         snapshot_id: selectedSnapshotId.value,
         config: {
-          recent_days: Number(recentDays.value) || 30,
-          target_prefix: targetPrefix.value.trim()
+          mode: foldMode.value,
+          keep_days: Number(keepDays.value) || 30,
+          archive_title: archiveTitle.value.trim() || '归档日期'
         }
       }
     })
     createdPlan.value = res.plan
-    emit('toast', `已生成日期折叠计划，共 ${res.plan?.operations?.length || 0} 项操作`)
+    emit('toast', `已生成日期归档草稿，共 ${res.plan?.operations?.length || 0} 项操作`)
   } catch (e) {
     emit('toast', e.message, 'error')
   } finally {
@@ -93,7 +95,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
           class="h-8 w-8 rounded-lg border border-subtle bg-surface flex items-center justify-center text-ink-muted hover:text-ink cursor-pointer"
           @click="emit('close')"
         >
-          <LoomIcon name="close" :size="15" />
+          <PluginIcon icon="x" class="w-4 h-4" />
         </button>
       </div>
 
@@ -115,14 +117,21 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
           </select>
         </div>
 
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <label class="space-y-1">
-            <span class="font-medium text-ink-secondary">保留最近多少天的日期目录不动</span>
-            <input v-model.number="recentDays" type="number" min="0" max="365" class="w-full h-9 px-3 rounded-lg border border-subtle bg-surface font-mono" />
+            <span class="font-medium text-ink-secondary">保留最近天数不动</span>
+            <input v-model.number="keepDays" type="number" min="1" max="365" class="w-full h-9 px-3 rounded-lg border border-subtle bg-surface font-mono" />
           </label>
           <label class="space-y-1">
-            <span class="font-medium text-ink-secondary">归档目标子目录（可选）</span>
-            <input v-model="targetPrefix" placeholder="例如 归档/按月" class="w-full h-9 px-3 rounded-lg border border-subtle bg-surface font-mono" />
+            <span class="font-medium text-ink-secondary">归档目录名</span>
+            <input v-model="archiveTitle" placeholder="归档日期" class="w-full h-9 px-3 rounded-lg border border-subtle bg-surface font-mono" />
+          </label>
+          <label class="space-y-1">
+            <span class="font-medium text-ink-secondary">归档模式</span>
+            <select v-model="foldMode" class="w-full h-9 px-2.5 rounded-lg border border-subtle bg-surface text-xs">
+              <option value="local">原目录内归档</option>
+              <option value="unified">统一归档根目录</option>
+            </select>
           </label>
         </div>
 
@@ -132,15 +141,15 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
           class="h-9 px-4 rounded-lg bg-accent hover:bg-accent-hover text-white font-semibold cursor-pointer disabled:opacity-45"
           @click="buildFoldPlan"
         >
-          {{ building ? '生成中...' : '生成折叠计划草稿' }}
+          {{ building ? '生成中...' : '生成日期归档草稿' }}
         </button>
 
         <div v-if="createdPlan" class="p-4 rounded-xl border border-emerald-500/30 bg-emerald-500/5 space-y-2">
           <div class="font-semibold text-emerald-700 dark:text-emerald-300">
-            折叠计划草稿已创建 (#{{ createdPlan.id?.slice(0, 8) }})
+            日期归档草稿已创建 (#{{ createdPlan.id?.slice(0, 8) }})
           </div>
           <div class="text-ink-secondary">
-            包含 <span class="font-mono font-semibold text-ink">{{ createdPlan.operations?.length || 0 }}</span> 项操作。前往「记录与撤销 → 历史计划」审阅并一键执行。
+            包含 <span class="font-mono font-semibold text-ink">{{ createdPlan.operations?.length || 0 }}</span> 项操作。前往「记录 → 草稿」确认并执行。
           </div>
           <button
             type="button"

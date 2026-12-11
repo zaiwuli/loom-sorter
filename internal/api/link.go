@@ -24,7 +24,8 @@ type LoomLinkConfig struct {
 	LoomURL           string `json:"loom_url"`
 	SelfURL           string `json:"self_url,omitempty"`
 	SecretSealed      string `json:"secret_sealed,omitempty"`
-	OnNotifyMode      string `json:"on_notify_mode"` // queue_only (default) | auto_preview | auto_safe
+	OnNotifyMode      string `json:"on_notify_mode"`     // queue_only (default) | auto_preview | auto_safe
+	AllowAutoExecute  bool   `json:"allow_auto_execute"` // Explicit local opt-in required before auto_safe executes
 	CloudRootCID      string `json:"cloud_root_cid,omitempty"`
 	CloudRootName     string `json:"cloud_root_name,omitempty"`
 	ExtractOutputCID  string `json:"extract_output_cid,omitempty"`
@@ -137,26 +138,20 @@ func (s *Server) upsertLinkedLoomTasks(incoming ...loombridge.LoomTask) {
 }
 
 func (s *Server) effectiveLoomMeta(br loombridge.State, link LoomLinkConfig) loombridge.State {
-	out := br
-	if out.CloudRootCID == "" {
-		out.CloudRootCID = link.CloudRootCID
+	if br.Available {
+		return br
 	}
-	if out.CloudRootName == "" {
-		out.CloudRootName = link.CloudRootName
+	if link.Enabled && strings.TrimSpace(link.LoomURL) != "" {
+		return loombridge.State{
+			CloudRootCID:      link.CloudRootCID,
+			CloudRootName:     link.CloudRootName,
+			ExtractOutputCID:  link.ExtractOutputCID,
+			ExtractOutputName: link.ExtractOutputName,
+			OfflineCID:        link.OfflineCID,
+			OfflineName:       link.OfflineName,
+		}
 	}
-	if out.ExtractOutputCID == "" {
-		out.ExtractOutputCID = link.ExtractOutputCID
-	}
-	if out.ExtractOutputName == "" {
-		out.ExtractOutputName = link.ExtractOutputName
-	}
-	if out.OfflineCID == "" {
-		out.OfflineCID = link.OfflineCID
-	}
-	if out.OfflineName == "" {
-		out.OfflineName = link.OfflineName
-	}
-	return out
+	return br
 }
 
 func (s *Server) mergedLoomTasks(br loombridge.State) []loombridge.LoomTask {
@@ -191,6 +186,7 @@ func (s *Server) handleGetLink(w http.ResponseWriter, _ *http.Request) {
 		"self_url":            cfg.SelfURL,
 		"has_secret":          cfg.SecretSealed != "",
 		"on_notify_mode":      cfg.OnNotifyMode,
+		"allow_auto_execute":  cfg.AllowAutoExecute,
 		"cloud_root_cid":      cfg.CloudRootCID,
 		"cloud_root_name":     cfg.CloudRootName,
 		"extract_output_cid":  cfg.ExtractOutputCID,
@@ -205,12 +201,13 @@ func (s *Server) handleGetLink(w http.ResponseWriter, _ *http.Request) {
 // handleSaveLink saves Loom direct-link configuration.
 func (s *Server) handleSaveLink(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Enabled      *bool  `json:"enabled"`
-		LoomURL      string `json:"loom_url"`
-		SelfURL      string `json:"self_url"`
-		Secret       string `json:"secret"`
-		ClearSecret  bool   `json:"clear_secret"`
-		OnNotifyMode string `json:"on_notify_mode"`
+		Enabled          *bool  `json:"enabled"`
+		LoomURL          string `json:"loom_url"`
+		SelfURL          string `json:"self_url"`
+		Secret           string `json:"secret"`
+		ClearSecret      bool   `json:"clear_secret"`
+		OnNotifyMode     string `json:"on_notify_mode"`
+		AllowAutoExecute *bool  `json:"allow_auto_execute"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
@@ -238,6 +235,9 @@ func (s *Server) handleSaveLink(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.OnNotifyMode != "" {
 		cur.OnNotifyMode = normalizeNotifyMode(body.OnNotifyMode)
+	}
+	if body.AllowAutoExecute != nil {
+		cur.AllowAutoExecute = *body.AllowAutoExecute
 	}
 	if body.ClearSecret {
 		cur.SecretSealed = ""
@@ -270,10 +270,11 @@ func inferRequestOrigin(r *http.Request) string {
 // handlePairWithLoom initiates 1-click bidirectional pairing from Sorter -> Loom.
 func (s *Server) handlePairWithLoom(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		LoomURL      string `json:"loom_url"`
-		SelfURL      string `json:"self_url"`
-		Secret       string `json:"secret"`
-		OnNotifyMode string `json:"on_notify_mode"`
+		LoomURL          string `json:"loom_url"`
+		SelfURL          string `json:"self_url"`
+		Secret           string `json:"secret"`
+		OnNotifyMode     string `json:"on_notify_mode"`
+		AllowAutoExecute *bool  `json:"allow_auto_execute"`
 	}
 	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&body)
 
@@ -360,6 +361,9 @@ func (s *Server) handlePairWithLoom(w http.ResponseWriter, r *http.Request) {
 	cur.SelfURL = selfURL
 	if body.OnNotifyMode != "" {
 		cur.OnNotifyMode = normalizeNotifyMode(body.OnNotifyMode)
+	}
+	if body.AllowAutoExecute != nil {
+		cur.AllowAutoExecute = *body.AllowAutoExecute
 	}
 	if secret != "" {
 		if sealed, err := s.store.Seal(secret); err == nil {
@@ -639,7 +643,8 @@ func (s *Server) handleAutoSortForLinkedTask(task loombridge.LoomTask, mode stri
 	}
 	_ = s.store.SaveSnapshot(snap)
 	plan := built.Plan
-	if mode == "auto_safe" && autoSafe {
+	linkCfg := s.loadLoomLinkConfig()
+	if mode == "auto_safe" && autoSafe && linkCfg.AllowAutoExecute {
 		plan.Status = "approved"
 		plan.ApprovedBy = "loom_link_auto_safe"
 		plan.ApprovedAt = id.NowUTC()
@@ -653,7 +658,7 @@ func (s *Server) handleAutoSortForLinkedTask(task loombridge.LoomTask, mode stri
 		return
 	}
 	_ = s.store.SavePlan(plan)
-	s.logEvent("info", "link", fmt.Sprintf("已为 Loom 任务「%s」自动生成待确认草稿 (%d 项)", task.Title, len(plan.Operations)))
+	s.logEvent("info", "link", fmt.Sprintf("已为云锦任务「%s」自动生成待确认草稿 (%d 项)", task.Title, len(plan.Operations)))
 }
 
 // pullTasksFromLoomHTTP fetches recent tasks directly from Loom's /api/v1/link/tasks endpoint.

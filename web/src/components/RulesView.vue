@@ -1,7 +1,7 @@
 <script setup>
 import { ref, computed, onMounted } from 'vue'
 import { api } from '../api'
-import LoomIcon from './LoomIcon.vue'
+import PluginIcon from './PluginIcon.vue'
 
 const emit = defineEmits(['toast'])
 
@@ -321,7 +321,7 @@ async function undoLastChange() {
   if (!previousVer.value) return
   try {
     await api('/api/v1/rules/restore', { method: 'POST', body: { version: previousVer.value } })
-    emit('toast', '已撤销回上一次保存的规则')
+    emit('toast', '已恢复到上一版本规则')
     await load()
   } catch (e) {
     emit('toast', e.message, 'error')
@@ -378,7 +378,7 @@ onMounted(load)
             class="h-8 px-3 rounded-lg border border-subtle bg-surface text-ink-secondary hover:text-ink cursor-pointer"
             @click="undoLastChange"
           >
-            撤销上次修改
+            恢复到上一版本
           </button>
           <button
             type="button"
@@ -404,7 +404,7 @@ onMounted(load)
             class="h-8 px-3 rounded-lg bg-accent/10 text-accent hover:bg-accent/15 font-semibold flex items-center gap-1 cursor-pointer shrink-0"
             @click="addClassificationRule"
           >
-            <LoomIcon name="plus" :size="13" />
+            <PluginIcon icon="plus" class="w-3.5 h-3.5" />
             <span>加一条分类规则</span>
           </button>
         </div>
@@ -437,7 +437,7 @@ onMounted(load)
                   aria-label="删除这条规则"
                   @click="removeRule(idx)"
                 >
-                  <LoomIcon name="trash" :size="14" />
+                  <PluginIcon icon="trash" class="w-3.5 h-3.5" />
                 </button>
               </div>
             </div>
@@ -500,7 +500,7 @@ onMounted(load)
             class="h-8 px-3 rounded-lg bg-accent/10 text-accent hover:bg-accent/15 font-semibold flex items-center gap-1 cursor-pointer shrink-0"
             @click="addRegexCleanStep"
           >
-            <LoomIcon name="plus" :size="13" />
+            <PluginIcon icon="plus" class="w-3.5 h-3.5" />
             <span>新增去广告正则</span>
           </button>
         </div>
@@ -534,7 +534,7 @@ onMounted(load)
                 aria-label="删除正则"
                 @click="removePipelineStep(st.id)"
               >
-                <LoomIcon name="trash" :size="14" />
+                <PluginIcon icon="trash" class="w-3.5 h-3.5" />
               </button>
             </div>
             <div v-if="PIPELINE_LABEL[st.id]?.desc" class="text-[11px] text-ink-muted">

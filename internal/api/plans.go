@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -37,17 +38,9 @@ func (s *Server) handlePreviewPlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	appSt := s.loadAppSettings()
 	libRoot := strings.TrimSpace(body.LibraryRoot)
 	if libRoot == "" {
-		switch snap.Backend {
-		case "p115":
-			libRoot = appSt.P115LibraryRootCID
-		case "cd2":
-			libRoot = s.loadCD2Settings().LibraryRoot
-		default:
-			libRoot = appSt.LocalLibraryRoot
-		}
+		libRoot, _ = s.effectiveLibraryRoot(snap.Backend)
 	}
 
 	var overrides []storage.PlanOverride
@@ -102,7 +95,9 @@ func (s *Server) handleFoldDateDirsPlan(w http.ResponseWriter, r *http.Request) 
 		LibraryRoot string                     `json:"library_root"`
 		Config      planner.FoldDateDirsConfig `json:"config"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -111,17 +106,9 @@ func (s *Server) handleFoldDateDirsPlan(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusNotFound, "SNAPSHOT_NOT_FOUND", "快照不存在")
 		return
 	}
-	appSt := s.loadAppSettings()
 	libRoot := strings.TrimSpace(body.LibraryRoot)
 	if libRoot == "" {
-		switch snap.Backend {
-		case "p115":
-			libRoot = appSt.P115LibraryRootCID
-		case "cd2":
-			libRoot = s.loadCD2Settings().LibraryRoot
-		default:
-			libRoot = appSt.LocalLibraryRoot
-		}
+		libRoot, _ = s.effectiveLibraryRoot(snap.Backend)
 	}
 	plan := planner.BuildFoldDateDirsPlan(snap, libRoot, body.Config, time.Now().UTC())
 	if err := s.store.SavePlan(plan); err != nil {
@@ -343,6 +330,139 @@ func (s *Server) handleApprovePlan(w http.ResponseWriter, r *http.Request) {
 	plan.ApprovedAt = now
 	s.logEvent("info", "plan", fmt.Sprintf("计划 %s (hash %s) 已审批通过", plan.ID[:8], plan.ContentHash[:8]))
 	writeJSON(w, http.StatusOK, map[string]any{"plan": plan})
+}
+
+// handleRunPlan implements POST /api/v1/plans/{id}/run: validates explicit user confirmations,
+// approves the draft plan, and starts execution in one unified call.
+func (s *Server) handleRunPlan(w http.ResponseWriter, r *http.Request) {
+	planID := r.PathValue("id")
+	plan, ok, err := s.store.GetPlan(planID, true)
+	if err != nil || !ok {
+		writeErr(w, http.StatusNotFound, "PLAN_NOT_FOUND", "草稿不存在")
+		return
+	}
+	if plan.Status != "draft" && plan.Status != "approved" {
+		writeErr(w, http.StatusConflict, "PLAN_NOT_RUNNABLE", fmt.Sprintf("当前状态为 %s，无法执行", plan.Status))
+		return
+	}
+	var body struct {
+		ContentHash        string   `json:"content_hash"`
+		ConfirmDestructive []string `json:"confirm_destructive"`
+		ConfirmLargeBatch  bool     `json:"confirm_large_batch"`
+		ConfirmStaleSnap   bool     `json:"confirm_stale_snapshot"`
+		ConfirmPurgePhrase string   `json:"confirm_purge_phrase"`
+		AddTrashToJunkList bool     `json:"add_trash_to_junk_blacklist"`
+		LoomTaskID         int64    `json:"loom_task_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	if strings.TrimSpace(body.ContentHash) != "" && strings.TrimSpace(body.ContentHash) != plan.ContentHash {
+		writeErr(w, http.StatusConflict, "CONTENT_HASH_MISMATCH", "草稿内容已变化，请刷新预览后重新确认")
+		return
+	}
+	if plan.Stats.BlockingConflicts > 0 {
+		writeErr(w, http.StatusConflict, "BLOCKING_CONFLICTS", fmt.Sprintf("存在 %d 项阻塞冲突，请先处理冲突", plan.Stats.BlockingConflicts))
+		return
+	}
+	if len(plan.Operations) == 0 {
+		writeErr(w, http.StatusBadRequest, "NO_OPERATIONS", "当前草稿没有需要执行的整理操作")
+		return
+	}
+
+	confirmed := map[string]bool{}
+	for _, c := range body.ConfirmDestructive {
+		confirmed[c] = true
+	}
+	var missing []string
+	if plan.Stats.TrashCount > 0 && !confirmed["trash"] {
+		missing = append(missing, "trash")
+	}
+	if plan.Stats.QuarantineCount > 0 && !confirmed["quarantine"] {
+		missing = append(missing, "quarantine")
+	}
+	if plan.Stats.MergeCount > 0 && !confirmed["merge_into"] {
+		missing = append(missing, "merge_into")
+	}
+	if plan.Stats.RmdirEmptyCount > 0 && !confirmed["rmdir_empty"] {
+		missing = append(missing, "rmdir_empty")
+	}
+	if (plan.Stats.TotalOps > 500 || plan.Stats.TrashCount > 50) && !body.ConfirmLargeBatch {
+		missing = append(missing, "large_batch")
+	}
+	if stale, _ := s.checkSnapshotStale(plan.SnapshotID, plan.Backend); stale && !body.ConfirmStaleSnap {
+		missing = append(missing, "stale_snapshot")
+	}
+	if plan.Kind == "purge" && strings.TrimSpace(body.ConfirmPurgePhrase) != "永久删除" && strings.TrimSpace(body.ConfirmPurgePhrase) != "PURGE" {
+		missing = append(missing, "purge_phrase")
+	}
+	if len(missing) > 0 {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":                 "CONFIRMATION_REQUIRED",
+			"message":               "请勾选全部必需的安全确认项后再开始整理",
+			"missing_confirmations": missing,
+		})
+		return
+	}
+
+	be, err := s.backendFor(plan.Backend)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error(), "对应存储后端尚未就绪")
+		return
+	}
+
+	if body.AddTrashToJunkList && plan.Stats.TrashCount > 0 {
+		var sha1s []string
+		for _, op := range plan.Operations {
+			if op.OpType == "trash" && len(op.Precondition.SHA1) == 40 {
+				sha1s = append(sha1s, op.Precondition.SHA1)
+			}
+		}
+		if len(sha1s) > 0 {
+			if rs, curRec, err := s.currentRuleSet(); err == nil {
+				if merged, added, err := rules.ApplyPatch(rs, rules.RulePatch{AddJunkSHA1: sha1s}, nil); err == nil && added > 0 {
+					if y, err := merged.MarshalYAML(); err == nil {
+						_, _ = s.store.CreateRuleSetVersion(curRec.Version, "user", fmt.Sprintf("执行草稿 %s 追加 %d 条垃圾 SHA1", plan.ID[:8], added), y)
+					}
+				}
+			}
+		}
+	}
+
+	if plan.Status == "draft" {
+		now := id.NowUTC()
+		if err := s.store.UpdatePlanStatus(plan.ID, "approved", "user", now); err != nil {
+			writeErr(w, http.StatusInternalServerError, "DB_ERROR", err.Error())
+			return
+		}
+		plan.Status = "approved"
+		plan.ApprovedBy = "user"
+		plan.ApprovedAt = now
+	}
+
+	if body.LoomTaskID > 0 {
+		_ = s.saveLoomTaskState(fmt.Sprintf("%d", body.LoomTaskID), loomTaskSortState{
+			SortStatus: "sorted",
+			LastPlanID: plan.ID,
+		})
+		s.notifyLoomTaskSorted(body.LoomTaskID, plan.ID)
+	}
+
+	if r.URL.Query().Get("sync") == "1" {
+		run, err := s.exec.Execute(r.Context(), plan, be)
+		if err != nil {
+			writeErr(w, http.StatusConflict, "EXECUTE_FAILED", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"plan": plan, "run": run})
+		return
+	}
+
+	go func() {
+		_, _ = s.exec.Execute(context.Background(), plan, be)
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]any{"accepted": true, "plan": plan})
 }
 
 func (s *Server) handleDiscardPlan(w http.ResponseWriter, r *http.Request) {

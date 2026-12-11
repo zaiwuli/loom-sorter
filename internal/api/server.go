@@ -35,6 +35,8 @@ type AppSettings struct {
 	LocalMediaRoot     string `json:"local_media_root"`
 	LocalLibraryRoot   string `json:"local_library_root"`
 	P115LibraryRootCID string `json:"p115_library_root_cid"`
+	P115AuthSource     string `json:"p115_auth_source"` // loom | manual
+	P115AccessMode     string `json:"p115_access_mode"` // auto | cd2 | p115
 	TrashRetentionDays int    `json:"trash_retention_days"`
 	OCRURL             string `json:"ocr_url"`
 	P115CookieSealed   string `json:"p115_cookie_sealed,omitempty"`
@@ -184,7 +186,100 @@ func (s *Server) loadAppSettings() AppSettings {
 	if st.TrashRetentionDays < 7 || st.TrashRetentionDays > 90 {
 		st.TrashRetentionDays = 30
 	}
+	if st.P115AuthSource != "loom" && st.P115AuthSource != "manual" {
+		if st.P115CookieSealed != "" {
+			st.P115AuthSource = "manual"
+		} else {
+			st.P115AuthSource = "loom"
+		}
+	}
+	if st.P115AccessMode != "auto" && st.P115AccessMode != "cd2" && st.P115AccessMode != "p115" {
+		st.P115AccessMode = "auto"
+	}
 	return st
+}
+
+func (s *Server) loomLinkMode(br loombridge.State, link LoomLinkConfig) string {
+	if br.Available {
+		return "shared"
+	}
+	if link.Enabled && strings.TrimSpace(link.LoomURL) != "" {
+		return "http"
+	}
+	return "none"
+}
+
+func (s *Server) effective115Backend() string {
+	st := s.loadAppSettings()
+	s.mu.RLock()
+	cd2OK := s.cd2BE != nil
+	p115OK := s.p115BE != nil
+	s.mu.RUnlock()
+	switch st.P115AccessMode {
+	case "cd2":
+		if cd2OK {
+			return "cd2"
+		}
+		return "none"
+	case "p115":
+		if p115OK {
+			return "p115"
+		}
+		return "none"
+	default: // auto
+		if cd2OK {
+			return "cd2"
+		}
+		if p115OK {
+			return "p115"
+		}
+		return "none"
+	}
+}
+
+// effectiveLibraryRoot resolves the single active target library root and its human-readable source label.
+func (s *Server) effectiveLibraryRoot(backend string) (string, string) {
+	st := s.loadAppSettings()
+	var br loombridge.State
+	if s.bridge != nil {
+		br = s.bridge.State()
+	}
+	effMeta := s.effectiveLoomMeta(br, s.loadLoomLinkConfig())
+
+	switch backend {
+	case "cd2":
+		cd2St := s.loadCD2Settings()
+		if r := strings.TrimSpace(cd2St.LibraryRoot); r != "" {
+			return r, "本机设置"
+		}
+		if name := strings.TrimSpace(effMeta.CloudRootName); name != "" {
+			base := strings.TrimRight(strings.TrimSpace(cd2St.RootPath), "/")
+			return base + "/" + strings.TrimLeft(name, "/"), "来自云锦"
+		}
+		if r := strings.TrimSpace(cd2St.RootPath); r != "" {
+			return r, "CD2 根目录"
+		}
+		return "/", "CD2 根目录"
+	case "p115":
+		if r := strings.TrimSpace(st.P115LibraryRootCID); r != "" && r != "0" {
+			return r, "本机设置"
+		}
+		if r := strings.TrimSpace(effMeta.CloudRootCID); r != "" && r != "0" {
+			return r, "来自云锦"
+		}
+		return "0", "115 根目录"
+	default: // local
+		if r := strings.TrimSpace(st.LocalLibraryRoot); r != "" && r != s.cfg.MediaRoot {
+			return r, "本机设置"
+		}
+		if br.Available && strings.TrimSpace(br.LocalMediaRoot) != "" {
+			return strings.TrimSpace(br.LocalMediaRoot), "来自云锦"
+		}
+		if r := strings.TrimSpace(st.LocalLibraryRoot); r != "" {
+			return r, "本机设置"
+		}
+		return s.cfg.MediaRoot, "默认媒体目录"
+	}
 }
 
 func (s *Server) loadHandoffConfig() handoff.Config {
@@ -279,20 +374,23 @@ func (s *Server) reloadBackends() {
 	var cli *p115.Client
 	var p115BE *adapter.Cloud115Backend
 	p115Src := "none"
-	if st.P115CookieSealed != "" {
-		if cookie, err := s.store.Unseal(st.P115CookieSealed); err == nil && cookie != "" {
-			if c, err := p115.NewClient(cookie, s.p115Gov); err == nil {
-				cli = c
-				p115BE = adapter.NewCloud115Backend(c, s.p115GW)
-				p115Src = "manual"
+	if st.P115AuthSource == "manual" {
+		if st.P115CookieSealed != "" {
+			if cookie, err := s.store.Unseal(st.P115CookieSealed); err == nil && cookie != "" {
+				if c, err := p115.NewClient(cookie, s.p115Gov); err == nil {
+					cli = c
+					p115BE = adapter.NewCloud115Backend(c, s.p115GW)
+					p115Src = "manual"
+				}
 			}
 		}
-	}
-	if cli == nil && br.Available && br.P115Cookie != "" {
-		if c, err := p115.NewClient(br.P115Cookie, s.p115Gov); err == nil {
-			cli = c
-			p115BE = adapter.NewCloud115Backend(c, s.p115GW)
-			p115Src = "loom_bridge"
+	} else {
+		if br.Available && br.P115Cookie != "" {
+			if c, err := p115.NewClient(br.P115Cookie, s.p115Gov); err == nil {
+				cli = c
+				p115BE = adapter.NewCloud115Backend(c, s.p115GW)
+				p115Src = "loom_bridge"
+			}
 		}
 	}
 
@@ -433,6 +531,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/plans/{id}", s.handleGetPlan)
 	mux.HandleFunc("POST /api/v1/plans/{id}/override", s.handleOverridePlan)
 	mux.HandleFunc("POST /api/v1/plans/{id}/approve", s.handleApprovePlan)
+	mux.HandleFunc("POST /api/v1/plans/{id}/run", s.handleRunPlan)
 	mux.HandleFunc("POST /api/v1/plans/{id}/discard", s.handleDiscardPlan)
 
 	// Runs, Journal, Rollback, Trash & Purge
@@ -610,30 +709,46 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	cd2Connected := s.cd2BE != nil
 	s.mu.RUnlock()
 	linkCfg := s.loadLoomLinkConfig()
+	linkMode := s.loomLinkMode(bridgeSt, linkCfg)
+	eff115 := s.effective115Backend()
+	locRoot, locSrc := s.effectiveLibraryRoot("local")
+	p115Root, p115RootSrc := s.effectiveLibraryRoot("p115")
+	cd2Root, cd2RootSrc := s.effectiveLibraryRoot("cd2")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"pending_plans":    draftCount,
-		"recent_plans":     plans,
-		"recent_runs":      runs,
-		"recent_handoff":   inbox,
-		"sources_count":    len(sources),
-		"ruleset_ver":      ruleRec.Version,
-		"cd2_connected":    cd2Connected,
-		"cd2_address":      cd2St.Address,
-		"cd2_root_path":    cd2St.RootPath,
-		"cd2_library_root": cd2St.LibraryRoot,
-		"p115_connected":   p115Connected,
-		"p115_source":      p115Src,
-		"p115_risk":        s.p115Gov.Status(time.Now()),
-		"loom_status":      loomSt,
-		"loom_bridge":      bridgeSt,
+		"version":               s.cfg.Version,
+		"pending_plans":         draftCount,
+		"recent_plans":          plans,
+		"recent_runs":           runs,
+		"recent_handoff":        inbox,
+		"sources_count":         len(sources),
+		"ruleset_ver":           ruleRec.Version,
+		"cd2_connected":         cd2Connected,
+		"cd2_address":           cd2St.Address,
+		"cd2_root_path":         cd2St.RootPath,
+		"cd2_library_root":      cd2St.LibraryRoot,
+		"p115_connected":        p115Connected,
+		"p115_source":           p115Src,
+		"p115_auth_source":      st.P115AuthSource,
+		"p115_access_mode":      st.P115AccessMode,
+		"effective_115_backend": eff115,
+		"p115_risk":             s.p115Gov.Status(time.Now()),
+		"loom_link_mode":        linkMode,
+		"loom_status":           loomSt,
+		"loom_bridge":           bridgeSt,
 		"loom_link": map[string]any{
 			"enabled":             linkCfg.Enabled,
 			"loom_url":            linkCfg.LoomURL,
 			"on_notify_mode":      linkCfg.OnNotifyMode,
+			"allow_auto_execute":  linkCfg.AllowAutoExecute,
 			"cloud_root_name":     linkCfg.CloudRootName,
 			"extract_output_name": linkCfg.ExtractOutputName,
 			"last_paired_at":      linkCfg.LastPairedAt,
 			"last_notify_at":      linkCfg.LastNotifyAt,
+		},
+		"effective_library_roots": map[string]any{
+			"local": map[string]string{"root": locRoot, "source": locSrc},
+			"p115":  map[string]string{"root": p115Root, "source": p115RootSrc},
+			"cd2":   map[string]string{"root": cd2Root, "source": cd2RootSrc},
 		},
 		"library_index": map[string]int{"local": localIdxCount, "p115": p115IdxCount, "cd2": cd2IdxCount},
 		"plugins":       s.loadPluginStates(),
@@ -723,6 +838,9 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 			"local_media_root":      st.LocalMediaRoot,
 			"local_library_root":    st.LocalLibraryRoot,
 			"p115_library_root_cid": st.P115LibraryRootCID,
+			"p115_auth_source":      st.P115AuthSource,
+			"p115_access_mode":      st.P115AccessMode,
+			"effective_115_backend": s.effective115Backend(),
 			"trash_retention_days":  st.TrashRetentionDays,
 			"ocr_url":               st.OCRURL,
 			"has_p115_cookie":       st.P115CookieSealed != "",
@@ -770,6 +888,8 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 			LocalMediaRoot     string `json:"local_media_root"`
 			LocalLibraryRoot   string `json:"local_library_root"`
 			P115LibraryRootCID string `json:"p115_library_root_cid"`
+			P115AuthSource     string `json:"p115_auth_source"`
+			P115AccessMode     string `json:"p115_access_mode"`
 			TrashRetentionDays int    `json:"trash_retention_days"`
 			OCRURL             string `json:"ocr_url"`
 			P115Cookie         string `json:"p115_cookie"`
@@ -861,6 +981,12 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if body.App.P115LibraryRootCID != "" {
 			cur.P115LibraryRootCID = body.App.P115LibraryRootCID
+		}
+		if body.App.P115AuthSource == "loom" || body.App.P115AuthSource == "manual" {
+			cur.P115AuthSource = body.App.P115AuthSource
+		}
+		if body.App.P115AccessMode == "auto" || body.App.P115AccessMode == "cd2" || body.App.P115AccessMode == "p115" {
+			cur.P115AccessMode = body.App.P115AccessMode
 		}
 		if body.App.TrashRetentionDays >= 7 && body.App.TrashRetentionDays <= 90 {
 			cur.TrashRetentionDays = body.App.TrashRetentionDays

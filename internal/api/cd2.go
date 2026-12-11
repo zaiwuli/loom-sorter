@@ -44,7 +44,7 @@ func defaultPluginStates() map[string]PluginState {
 		"dir_sorter":   {Enabled: true, Config: map[string]any{"default_backend": "auto", "max_dirs": 80, "max_items": 1500}},
 		"loom_bridge":  {Enabled: true, Config: map[string]any{"auto_filter_pending": true}},
 		"tree_offline": {Enabled: true, Config: map[string]any{"default_root_ref": "0"}},
-		"date_folder":  {Enabled: true, Config: map[string]any{"recent_days": 30}},
+		"date_folder":  {Enabled: true, Config: map[string]any{"keep_days": 30}},
 		"rules_engine": {Enabled: true},
 		"cd2_conn":     {Enabled: false},
 		"p115_conn":    {Enabled: true},

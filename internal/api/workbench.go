@@ -801,6 +801,11 @@ func (s *Server) handleWorkbenchPreview(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusInternalServerError, "PREVIEW_BUILD_ERROR", err.Error())
 		return
 	}
+	// Persist preview snapshot & draft plan so user can resume from「记录 → 草稿」even after leaving.
+	if len(built.Plan.Operations) > 0 {
+		_ = s.store.SaveSnapshot(snap)
+		_ = s.store.SavePlan(built.Plan)
+	}
 	tree := buildTargetTree(built.Decisions, built.Plan.Conflicts)
 	policies, _ := s.store.ListFolderPolicies(body.Backend)
 	suggestedTargets := s.collectSuggestedTargets()
@@ -812,6 +817,7 @@ func (s *Server) handleWorkbenchPreview(w http.ResponseWriter, r *http.Request) 
 		"library_root":      built.Plan.LibraryRoot,
 		"item_count":        snap.ItemCount,
 		"complete":          snap.Complete,
+		"plan_id":           built.Plan.ID,
 		"plan":              built.Plan,
 		"decisions":         built.Decisions,
 		"target_tree":       tree,
@@ -897,10 +903,12 @@ func (s *Server) handleWorkbenchExecute(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// Persist snapshot & approved plan only when committing to execute
-	if err := s.store.SaveSnapshot(snap); err != nil {
-		writeErr(w, http.StatusInternalServerError, "DB_ERROR", err.Error())
-		return
+	// Persist snapshot if not already saved during preview
+	if _, exists, _ := s.store.GetSnapshot(snap.ID, false); !exists {
+		if err := s.store.SaveSnapshot(snap); err != nil {
+			writeErr(w, http.StatusInternalServerError, "DB_ERROR", err.Error())
+			return
+		}
 	}
 	plan.Status = "approved"
 	plan.ApprovedBy = "workbench"
@@ -944,32 +952,9 @@ func (s *Server) buildLivePlan(ctx context.Context, snap storage.Snapshot, libra
 	if err != nil {
 		return planner.BuildResult{}, false, "", err
 	}
-	appSt := s.loadAppSettings()
 	libRoot := strings.TrimSpace(libraryRoot)
 	if libRoot == "" {
-		if snap.Backend == "cd2" {
-			libRoot = s.loadCD2Settings().LibraryRoot
-		} else if snap.Backend == "p115" {
-			libRoot = strings.TrimSpace(appSt.P115LibraryRootCID)
-			if (libRoot == "" || libRoot == "0") && s.bridge != nil {
-				if br := s.bridge.State(); br.Available && strings.TrimSpace(br.CloudRootCID) != "" {
-					libRoot = strings.TrimSpace(br.CloudRootCID)
-				}
-			}
-			if libRoot == "" {
-				libRoot = "0"
-			}
-		} else {
-			libRoot = strings.TrimSpace(appSt.LocalLibraryRoot)
-			if libRoot == "" && s.bridge != nil {
-				if br := s.bridge.State(); br.Available && strings.TrimSpace(br.LocalMediaRoot) != "" {
-					libRoot = strings.TrimSpace(br.LocalMediaRoot)
-				}
-			}
-			if libRoot == "" {
-				libRoot = appSt.LocalMediaRoot
-			}
-		}
+		libRoot, _ = s.effectiveLibraryRoot(snap.Backend)
 	}
 	pinned := map[string]bool{}
 	colls := map[string]bool{}
