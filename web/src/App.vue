@@ -474,7 +474,6 @@ onUnmounted(() => {
           ref="settingsRef"
           :overview="overview"
           @toast="pushToast"
-          @open-workbench="switchTab('workbench')"
           @open-records="switchTab('records')"
           @open-rules="switchTab('rules')"
           @subview-change="(t) => (settingsSubTitle = t)"

@@ -124,11 +124,12 @@ async function openTaskInBrowser(task) {
   if (be === 'cd2') {
     try {
       const res = await api(`/api/v1/loom-tasks/${task.id}/resolve-cd2`, { method: 'POST' })
-      if (res.path) {
+      const resolvedTarget = res.ref || res.path
+      if (resolvedTarget) {
         if (!res.exact) {
           locateNotice.value = '没找到任务精确子目录，已为你打开上级目录，请手动选择。'
         }
-        await loadDir(res.path)
+        await loadDir(resolvedTarget)
         return
       }
     } catch {
