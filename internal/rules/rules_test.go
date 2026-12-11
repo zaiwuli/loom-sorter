@@ -166,3 +166,19 @@ rules:
 		t.Fatalf("unexpected patch apply result: applied=%d err=%v", applied, err)
 	}
 }
+
+func TestDefaultPureGalleryRuleMatchesGalleryBundle(t *testing.T) {
+	rs, err := ParseYAML(DefaultRuleSetYAML())
+	if err != nil {
+		t.Fatalf("parse default rules: %v", err)
+	}
+	dec := Evaluate(rs, UnitFacts{
+		UnitID:     "u-gal",
+		Name:       "Vacation Photos",
+		Kind:       "dir",
+		BundleKind: "gallery",
+	})
+	if dec.RuleID != "pure-gallery" {
+		t.Fatalf("expected pure-gallery rule to match bundle.kind=gallery, got rule=%q action=%q", dec.RuleID, dec.Action)
+	}
+}

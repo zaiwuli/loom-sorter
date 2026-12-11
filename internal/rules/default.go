@@ -246,7 +246,7 @@ rules:
     priority: 420
     match:
       all:
-        - fact: bundle.kind=pure_gallery
+        - fact: bundle.kind=gallery
     action:
       type: move
       target: '图集与套包/{date.y|default:未标日期}'
