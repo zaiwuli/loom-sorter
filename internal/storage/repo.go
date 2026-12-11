@@ -622,12 +622,6 @@ func (s *Store) CountLibraryIndex(backend, libraryRoot string) (int, error) {
 
 // --- Handoff Consumed ---
 
-func (s *Store) IsHandoffConsumed(manifestID string) (bool, error) {
-	var n int
-	err := s.readDB.QueryRow(`SELECT COUNT(*) FROM handoff_consumed WHERE manifest_id = ?`, manifestID).Scan(&n)
-	return n > 0, err
-}
-
 // HandoffConsumedStatus returns the recorded status for a manifest.
 func (s *Store) HandoffConsumedStatus(manifestID string) (string, bool) {
 	var st string
