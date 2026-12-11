@@ -188,10 +188,11 @@ async function toggleExclude(item) {
   await applyOverrideToPlan(key, 'exclude', !cur.exclude ? 'true' : 'false')
 }
 
-function startEdit(item) {
+function startEdit(item, targetDir = '') {
   editingKey.value = item.stable_key
-  editTarget.value = overrides.value[item.stable_key]?.target || item.target_dir || ''
-  editName.value = overrides.value[item.stable_key]?.name || item.dst_name || item.name || ''
+  const fallbackDir = targetDir && !targetDir.startsWith('[') ? targetDir : ''
+  editTarget.value = overrides.value[item.stable_key]?.target || fallbackDir
+  editName.value = overrides.value[item.stable_key]?.name || item.name_after || item.name_before || ''
 }
 
 async function commitEdit(item) {
@@ -236,10 +237,10 @@ const filteredTree = computed(() => {
   return nodes
     .map((node) => {
       const items = (node.items || []).filter((it) => {
-        if (previewFilter.value === 'move' && !['move', 'move_rename', 'rename', 'merge_into'].includes(it.op_type)) return false
-        if (previewFilter.value === 'clean' && !['trash', 'quarantine', 'rmdir_empty'].includes(it.op_type)) return false
-        if (previewFilter.value === 'skip' && it.op_type !== 'skip' && !overrides.value[it.stable_key]?.exclude) return false
-        if (q && !(it.name || '').toLowerCase().includes(q) && !(it.dst_name || '').toLowerCase().includes(q)) return false
+        if (previewFilter.value === 'move' && !['move', 'move_rename', 'rename', 'merge_into', 'group_series'].includes(it.action)) return false
+        if (previewFilter.value === 'clean' && !['trash', 'quarantine', 'rmdir_empty'].includes(it.action)) return false
+        if (previewFilter.value === 'skip' && it.action !== 'skip' && !overrides.value[it.stable_key]?.exclude) return false
+        if (q && !(it.name_before || '').toLowerCase().includes(q) && !(it.name_after || '').toLowerCase().includes(q)) return false
         return true
       })
       return { ...node, items }
@@ -465,14 +466,14 @@ onMounted(() => {
             <div v-for="it in node.items" :key="it.stable_key" class="px-4 py-2.5 flex flex-col gap-2">
               <div class="flex items-center justify-between gap-3 flex-wrap">
                 <div class="min-w-0 flex-1">
-                  <div class="font-medium text-ink truncate" :class="overrides[it.stable_key]?.exclude ? 'line-through opacity-50' : ''">{{ it.name }}</div>
-                  <div class="text-ink-muted font-mono truncate mt-0.5">→ {{ it.dst_name || it.name }}</div>
+                  <div class="font-medium text-ink truncate" :class="overrides[it.stable_key]?.exclude ? 'line-through opacity-50' : ''">{{ it.name_before }}</div>
+                  <div class="text-ink-muted font-mono truncate mt-0.5">→ {{ it.name_after || it.name_before }}</div>
                 </div>
                 <div class="flex items-center gap-1.5 shrink-0">
-                  <span class="px-2 py-0.5 rounded-full text-[11px] font-medium" :class="it.op_type === 'trash' ? 'bg-amber-500/15 text-amber-700' : it.op_type === 'skip' ? 'bg-subtle text-ink-muted' : 'bg-accent/10 text-accent'">
-                    {{ it.op_type === 'trash' ? '回收站' : it.op_type === 'quarantine' ? '待核对' : it.op_type === 'skip' ? '不动' : '整理' }}
+                  <span class="px-2 py-0.5 rounded-full text-[11px] font-medium" :class="it.action === 'trash' || it.action === 'quarantine' ? 'bg-amber-500/15 text-amber-700' : it.action === 'skip' ? 'bg-subtle text-ink-muted' : 'bg-accent/10 text-accent'">
+                    {{ it.action === 'trash' ? '回收站' : it.action === 'quarantine' ? '待核对' : it.action === 'rmdir_empty' ? '清理空目录' : it.action === 'skip' ? '不动' : '整理' }}
                   </span>
-                  <button type="button" class="h-7 px-2 rounded-md border border-subtle bg-surface hover:border-strong text-ink-secondary cursor-pointer" @click="startEdit(it)">改路径/改名</button>
+                  <button type="button" class="h-7 px-2 rounded-md border border-subtle bg-surface hover:border-strong text-ink-secondary cursor-pointer" @click="startEdit(it, node.target_dir)">改路径/改名</button>
                   <button type="button" :disabled="applyingOverride" class="h-7 px-2 rounded-md border border-subtle bg-surface hover:border-strong text-ink-muted cursor-pointer" @click="toggleExclude(it)">
                     {{ overrides[it.stable_key]?.exclude ? '恢复' : '不动这项' }}
                   </button>
