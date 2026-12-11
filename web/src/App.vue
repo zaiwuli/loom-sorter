@@ -266,7 +266,7 @@ onUnmounted(() => {
       </nav>
 
       <!-- Pinned Telemetry Footer (matching Loom) -->
-      <div class="rounded-xl border border-subtle bg-surface px-3.5 py-2.5 flex items-center justify-between gap-2.5 text-sm">
+      <div class="rounded-xl border border-subtle bg-surface px-3.5 py-2 flex items-center justify-between gap-2.5 text-xs leading-tight">
         <div class="min-w-0 space-y-0.5">
           <div class="flex items-center gap-2 text-ink font-medium">
             <span class="w-2 h-2 rounded-full shrink-0" :class="is115Online ? 'bg-emerald-500' : 'bg-amber-500'" />
@@ -486,31 +486,29 @@ onUnmounted(() => {
     <!-- Mobile Bottom Tab Bar (5 tabs, safe-area aware, matching Loom) -->
     <nav
       aria-label="移动端主导航"
-      class="md:hidden fixed bottom-0 inset-x-0 z-30 border-t border-subtle bg-surface/95 backdrop-blur-md grid grid-cols-5 pb-[env(safe-area-inset-bottom)]"
+      class="md:hidden fixed bottom-0 inset-x-0 z-30 bg-surface/95 backdrop-blur-md border-t border-subtle grid grid-cols-5 pt-1 pb-[calc(0.35rem+env(safe-area-inset-bottom))]"
     >
       <button
         v-for="item in MOBILE_NAV"
         :key="item.id"
         type="button"
-        class="py-2 flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors"
+        class="min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors"
         :class="tab === item.id ? 'text-accent font-semibold' : 'text-ink-muted'"
         @click="switchTab(item.id)"
       >
-        <PluginIcon :icon="item.icon" class="w-5 h-5" />
+        <PluginIcon :icon="item.icon" class="w-[18px] h-[18px]" />
         <span>{{ item.label }}</span>
       </button>
     </nav>
 
-    <!-- Single Dark Toast (matching Loom) -->
-    <Transition name="fade">
-      <div
-        v-if="toastMsg"
-        role="status"
-        aria-live="polite"
-        class="fixed bottom-20 md:bottom-5 left-1/2 -translate-x-1/2 z-50 max-w-md px-4 py-2.5 rounded-xl bg-slate-900 dark:bg-slate-800 text-white text-xs font-medium shadow-lg border border-white/10"
-      >
-        {{ toastMsg }}
-      </div>
-    </Transition>
+    <!-- Global Toast Notification (matching Loom) -->
+    <div
+      v-if="toastMsg"
+      role="status"
+      aria-live="polite"
+      class="loom-toast fixed top-14 md:top-auto md:bottom-5 inset-x-4 md:inset-x-auto md:right-5 z-50 px-4 py-2.5 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-medium text-center md:text-left"
+    >
+      {{ toastMsg }}
+    </div>
   </div>
 </template>
