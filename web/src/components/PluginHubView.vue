@@ -10,7 +10,7 @@ const props = defineProps({
   overview: { type: Object, default: () => ({}) }
 })
 
-const emit = defineEmits(['toast', 'open-workbench', 'open-records', 'open-rules', 'subview-change', 'reload-overview'])
+const emit = defineEmits(['toast', 'open-records', 'open-rules', 'subview-change', 'reload-overview'])
 
 const activeId = ref('')
 const loading = ref(false)
@@ -27,7 +27,7 @@ const foldDrawerOpen = ref(false)
 const settings = ref({
   loom_bridge: {},
   cd2: { enabled: false, connected: false, address: '', api_token: '', has_api_token: false, root_path: '/', library_root: '', min_interval_ms: 350 },
-  app: { local_media_root: '/media', local_library_root: '', p115_library_root_cid: '', p115_auth_source: 'loom', p115_access_mode: 'auto', notify_via_loom: true, effective_115_backend: 'none', trash_retention_days: 30, ocr_url: '', has_p115_cookie: false, p115_source: 'none', p115_cookie: '' },
+  app: { local_media_root: '/media', local_library_root: '', p115_library_root_cid: '', p115_access_mode: 'auto', notify_via_loom: true, effective_115_backend: 'none', trash_retention_days: 30, p115_source: 'none' },
   git: { enabled: false, repo: '', branch: 'main', trees_dir: 'trees', plans_dir: 'plans', proxy_url: '', auto_clean_after_exec: false, has_token: false, token: '' }
 })
 const linkForm = ref({
@@ -150,7 +150,7 @@ async function loadAll() {
       const s = stRes.value
       settings.value.loom_bridge = s.loom_bridge || {}
       settings.value.cd2 = { ...settings.value.cd2, ...(s.cd2 || {}), api_token: '' }
-      settings.value.app = { ...settings.value.app, ...(s.app || {}), p115_cookie: '' }
+      settings.value.app = { ...settings.value.app, ...(s.app || {}) }
       settings.value.git = { ...settings.value.git, ...(s.git || {}), token: '' }
     }
     if (lnkRes.status === 'fulfilled') {
@@ -265,7 +265,6 @@ async function saveP115AndCD2() {
   try {
     const body = {
       app: {
-        p115_auth_source: 'loom',
         p115_access_mode: settings.value.app.p115_access_mode
       },
       cd2: {
