@@ -4,7 +4,7 @@ import { api, fmtTime } from '../api'
 import PluginIcon from './PluginIcon.vue'
 import ConfirmRunPanel from './ConfirmRunPanel.vue'
 
-const emit = defineEmits(['toast', 'refresh-overview'])
+const emit = defineEmits(['toast'])
 
 const section = ref('runs') // runs | drafts | trash | logs
 const runs = ref([])
