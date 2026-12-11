@@ -455,7 +455,7 @@ async function importProposal() {
 async function decodeLoom1() {
   if (!loom1Text.value.trim()) return
   try {
-    decodeResult.value = await api('/api/v1/external/decode-loom1', { method: 'POST', body: { text: loom1Text.value } })
+    decodeResult.value = await api('/api/v1/external/decode-loom1', { method: 'POST', body: { payload: loom1Text.value } })
     emit('toast', '旧版规则解码成功')
   } catch (e) {
     emit('toast', e.message, 'error')
