@@ -355,10 +355,7 @@ func (r *ListSubFileRequest) unmarshalWire(b []byte) error {
 
 // HashType enum values from clouddrive.CloudDriveFile.HashType.
 const (
-	HashTypeUnknown    uint32 = 0
-	HashTypeMD5        uint32 = 1
-	HashTypeSHA1       uint32 = 2
-	HashTypePikPakSHA1 uint32 = 3
+	HashTypeSHA1 uint32 = 2
 )
 
 // CloudFile mirrors clouddrive.CloudDriveFile (subset needed for browsing, metadata & SHA1).
@@ -840,9 +837,7 @@ func (r *RenameFileRequest) unmarshalWire(b []byte) error {
 
 // ConflictPolicy values for MoveFileRequest.
 const (
-	ConflictOverwrite uint32 = 0
-	ConflictRename    uint32 = 1
-	ConflictSkip      uint32 = 2
+	ConflictSkip uint32 = 2
 )
 
 // MoveFileRequest mirrors clouddrive.MoveFileRequest.

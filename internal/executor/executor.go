@@ -56,15 +56,6 @@ func (c *ControlSignal) Abort() {
 	c.mu.Unlock()
 }
 
-func (c *ControlSignal) WaitIfPaused() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for c.paused && !c.aborted {
-		c.cond.Wait()
-	}
-	return c.aborted
-}
-
 // WaitIfPausedCtx waits until resumed/aborted or ctx expires. The ctx expiry
 // is broadcast into the cond wait so a paused run can be bounded by the
 // caller's timeout (e.g. the 10-minute auto_safe execution budget) instead
@@ -402,8 +393,8 @@ func (e *Executor) executeInternal(ctx context.Context, plan storage.PlanRecord,
 			Phase:      "intent",
 			Op:         effOp.OpType,
 			Backend:    plan.Backend,
-			Src:        storage.JournalRef{Ref: refString(effOp.SrcRef), Parent: effOp.SrcRef.ParentCID, Name: effOp.Inverse.Name},
-			Dst:        storage.JournalRef{Parent: refString(effOp.DstParentRef), Name: effOp.DstName},
+			Src:        storage.JournalRef{Ref: effOp.SrcRef.RefString(), Parent: effOp.SrcRef.ParentCID, Name: effOp.Inverse.Name},
+			Dst:        storage.JournalRef{Parent: effOp.DstParentRef.RefString(), Name: effOp.DstName},
 			Pre:        effOp.Precondition,
 			Reversible: effOp.Reversible,
 		}
@@ -594,7 +585,7 @@ func (e *Executor) executeOne(ctx context.Context, be adapter.Backend, libraryRo
 			return "failed", nil, err
 		}
 		dirCache[op.DstName] = ref
-		actual := &storage.JournalRef{Ref: refString(ref), Parent: libraryRoot, Name: op.DstName}
+		actual := &storage.JournalRef{Ref: ref.RefString(), Parent: libraryRoot, Name: op.DstName}
 		return "applied", actual, nil
 
 	case "move", "rename", "move_rename", "merge_into", "trash", "quarantine":
@@ -647,13 +638,13 @@ func (e *Executor) executeOne(ctx context.Context, be adapter.Backend, libraryRo
 			}
 			return "failed", nil, err
 		}
-		return "applied", &storage.JournalRef{Ref: refString(op.SrcRef), Name: op.DstName}, nil
+		return "applied", &storage.JournalRef{Ref: op.SrcRef.RefString(), Name: op.DstName}, nil
 
 	case "purge":
 		if err := be.Purge(ctx, op.SrcRef); err != nil {
 			return "failed", nil, err
 		}
-		return "applied", &storage.JournalRef{Ref: refString(op.SrcRef), Name: op.DstName}, nil
+		return "applied", &storage.JournalRef{Ref: op.SrcRef.RefString(), Name: op.DstName}, nil
 
 	default:
 		return "failed", nil, fmt.Errorf("UNSUPPORTED_OP_TYPE: %s", op.OpType)
@@ -703,13 +694,6 @@ func sanitizeErrorMsg(msg string) string {
 		return msg[:300]
 	}
 	return msg
-}
-
-func refString(r storage.BackendRef) string {
-	if r.FID != "" {
-		return "fid:" + r.FID
-	}
-	return r.Path
 }
 
 func (e *Executor) publish(ev string, payload any) {
