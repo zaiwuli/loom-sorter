@@ -76,8 +76,8 @@ func NewClient(cfg Config) (*Client, error) {
 		conn:        conn,
 		minInterval: interval,
 	}
-	if strings.TrimSpace(cfg.APIToken) != "" {
-		c.cachedToken = strings.TrimSpace(cfg.APIToken)
+	if tok := normalizeAPIToken(cfg.APIToken); tok != "" {
+		c.cachedToken = tok
 	}
 	return c, nil
 }
@@ -148,7 +148,7 @@ func (c *Client) ensureToken(ctx context.Context, forceRefresh bool) (string, er
 	c.tokenMu.Lock()
 	defer c.tokenMu.Unlock()
 
-	if static := strings.TrimSpace(c.cfg.APIToken); static != "" {
+	if static := normalizeAPIToken(c.cfg.APIToken); static != "" {
 		return static, nil
 	}
 	if !forceRefresh && c.cachedToken != "" && (c.tokenExp.IsZero() || time.Now().Add(2*time.Minute).Before(c.tokenExp)) {
@@ -176,6 +176,14 @@ func (c *Client) ensureToken(ctx context.Context, forceRefresh bool) (string, er
 	c.cachedToken = strings.TrimSpace(resp.Token)
 	c.tokenExp = resp.Expiration
 	return c.cachedToken, nil
+}
+
+func normalizeAPIToken(raw string) string {
+	tok := strings.TrimSpace(raw)
+	if len(tok) > 7 && strings.EqualFold(tok[:7], "Bearer ") {
+		return strings.TrimSpace(tok[7:])
+	}
+	return tok
 }
 
 func (c *Client) authCtx(ctx context.Context, forceRefresh bool) (context.Context, error) {

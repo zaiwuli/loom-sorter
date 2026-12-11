@@ -26,7 +26,7 @@ const foldDrawerOpen = ref(false)
 // Settings data
 const settings = ref({
   loom_bridge: {},
-  cd2: { enabled: false, connected: false, address: '', username: '', password: '', api_token: '', has_password: false, has_api_token: false, root_path: '/', library_root: '', min_interval_ms: 350 },
+  cd2: { enabled: false, connected: false, address: '', api_token: '', has_api_token: false, root_path: '/', library_root: '', min_interval_ms: 350 },
   app: { local_media_root: '/media', local_library_root: '', p115_library_root_cid: '', p115_auth_source: 'loom', p115_access_mode: 'auto', effective_115_backend: 'none', trash_retention_days: 30, ocr_url: '', has_p115_cookie: false, p115_source: 'none', p115_cookie: '' },
   git: { enabled: false, repo: '', branch: 'main', trees_dir: 'trees', plans_dir: 'plans', proxy_url: '', auto_clean_after_exec: false, has_token: false, token: '' }
 })
@@ -149,7 +149,7 @@ async function loadAll() {
     if (stRes.status === 'fulfilled') {
       const s = stRes.value
       settings.value.loom_bridge = s.loom_bridge || {}
-      settings.value.cd2 = { ...settings.value.cd2, ...(s.cd2 || {}), password: '', api_token: '' }
+      settings.value.cd2 = { ...settings.value.cd2, ...(s.cd2 || {}), api_token: '' }
       settings.value.app = { ...settings.value.app, ...(s.app || {}), p115_cookie: '' }
       settings.value.git = { ...settings.value.git, ...(s.git || {}), token: '' }
     }
@@ -260,9 +260,8 @@ async function saveP115AndCD2() {
       cd2: {
         enabled: settings.value.cd2.enabled,
         address: settings.value.cd2.address.trim(),
-        username: settings.value.cd2.username.trim(),
-        password: settings.value.cd2.password,
         api_token: settings.value.cd2.api_token.trim(),
+        clear_password: true,
         root_path: settings.value.cd2.root_path.trim() || '/',
         library_root: settings.value.cd2.library_root.trim(),
         min_interval_ms: Number(settings.value.cd2.min_interval_ms) || 350
@@ -286,14 +285,12 @@ async function testCD2() {
       method: 'POST',
       body: {
         address: settings.value.cd2.address.trim(),
-        username: settings.value.cd2.username.trim(),
-        password: settings.value.cd2.password,
         api_token: settings.value.cd2.api_token.trim(),
         root_path: settings.value.cd2.root_path.trim() || '/'
       }
     })
     if (res.ok) {
-      emit('toast', `CD2 连接成功（根目录共 ${res.root_entries ?? 0} 项）`)
+      emit('toast', `CD2 连接成功（根目录共 ${res.entry_count ?? 0} 项）`)
     } else {
       emit('toast', res.error || 'CD2 连接失败', 'error')
     }
@@ -317,7 +314,6 @@ async function saveLibraryRoots() {
         cd2: {
           enabled: settings.value.cd2.enabled,
           address: settings.value.cd2.address,
-          username: settings.value.cd2.username,
           root_path: settings.value.cd2.root_path,
           library_root: settings.value.cd2.library_root.trim(),
           min_interval_ms: settings.value.cd2.min_interval_ms
@@ -699,13 +695,9 @@ onMounted(loadAll)
               <label class="block text-xs font-semibold text-ink-secondary mb-1">115 在 CD2 中的根目录</label>
               <input v-model="settings.cd2.root_path" placeholder="/115open" class="w-full h-10 px-3 rounded-xl text-sm font-mono border border-subtle bg-subtle/60 focus:bg-surface focus:outline-none focus:border-accent" />
             </div>
-            <div>
-              <label class="block text-xs font-semibold text-ink-secondary mb-1">CD2 用户名</label>
-              <input v-model="settings.cd2.username" class="w-full h-10 px-3 rounded-xl text-sm border border-subtle bg-subtle/60 focus:bg-surface focus:outline-none focus:border-accent" />
-            </div>
-            <div>
-              <label class="block text-xs font-semibold text-ink-secondary mb-1">CD2 密码</label>
-              <input v-model="settings.cd2.password" type="password" :placeholder="settings.cd2.has_password ? '已加密保存（留空保持不变）' : '输入密码'" class="w-full h-10 px-3 rounded-xl text-sm border border-subtle bg-subtle/60 focus:bg-surface focus:outline-none focus:border-accent" />
+            <div class="md:col-span-2">
+              <label class="block text-xs font-semibold text-ink-secondary mb-1">CD2 API Token（加密存储，只写不读）</label>
+              <input v-model="settings.cd2.api_token" type="password" :placeholder="settings.cd2.has_api_token ? '已加密保存（留空保持不变，粘贴新值则替换）' : '粘贴 CloudDrive2 API Token'" class="w-full h-10 px-3 rounded-xl text-sm font-mono border border-subtle bg-subtle/60 focus:bg-surface focus:outline-none focus:border-accent" />
             </div>
           </div>
         </div>
