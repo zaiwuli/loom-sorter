@@ -101,9 +101,11 @@ func ImportProposal(raw []byte, snap storage.Snapshot, libraryRoot string) (Impo
 		case "move", "rename", "move_rename":
 		case "trash":
 			destructive = true
+			stats.TrashCount++
 			targetRel = path.Join(".sorter-trash", "pending", path.Dir(it.RelPath))
 		case "quarantine":
 			destructive = true
+			stats.QuarantineCount++
 			if targetRel == "" {
 				targetRel = ".sorter-quarantine/外部提案"
 			} else if !strings.HasPrefix(targetRel, ".sorter-quarantine/") {
@@ -141,7 +143,7 @@ func ImportProposal(raw []byte, snap storage.Snapshot, libraryRoot string) (Impo
 			DstParentRef: targetRef(snap.Backend, libraryRoot, targetRel),
 			DstName:      dstName,
 			Precondition: storage.JournalPre{Exists: true, Size: it.Size, SHA1: it.SHA1, Mtime: it.Mtime},
-			Inverse:      storage.JournalRef{Ref: it.BackendRef.Path, Parent: it.BackendRef.ParentCID, Name: it.Name},
+			Inverse:      storage.JournalRef{Ref: it.BackendRef.RefString(), Parent: it.BackendRef.ParentCID, Name: it.Name},
 			Reversible:   true,
 			Destructive:  destructive,
 			Wave:         1 + (seq-1)/50,
@@ -214,11 +216,18 @@ func DecodeLegacyLOOM1(blob string) ([]byte, error) {
 }
 
 func targetRef(backend, libraryRoot, rel string) storage.BackendRef {
-	if backend == "local" {
+	switch backend {
+	case "local":
 		if rel == "" {
 			return storage.BackendRef{Path: libraryRoot}
 		}
 		return storage.BackendRef{Path: filepath.Join(libraryRoot, filepath.FromSlash(rel))}
+	case "cd2":
+		if rel == "" {
+			return storage.BackendRef{Path: path.Clean("/" + strings.TrimPrefix(libraryRoot, "/"))}
+		}
+		return storage.BackendRef{Path: path.Join(path.Clean("/"+strings.TrimPrefix(libraryRoot, "/")), rel)}
+	default:
+		return storage.BackendRef{Path: rel, ParentCID: libraryRoot}
 	}
-	return storage.BackendRef{Path: rel, ParentCID: libraryRoot}
 }

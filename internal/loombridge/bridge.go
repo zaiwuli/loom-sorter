@@ -243,6 +243,12 @@ func (b *Bridge) readOnce(ctx context.Context) State {
 		st.LocalWorkDir = strings.TrimSpace(localCfg.WorkDir)
 		st.LocalExtractOutput = strings.TrimSpace(localCfg.ExtractOutput)
 	}
+	if st.LocalMediaRoot == "" {
+		st.LocalMediaRoot = "/media"
+	}
+	if st.LocalWorkDir == "" {
+		st.LocalWorkDir = "/work"
+	}
 
 	var circ struct {
 		UntilUnix int64  `json:"until_unix"`
@@ -337,7 +343,7 @@ func queryAllTasks(ctx context.Context, db *sql.DB, limit int) []LoomTask {
 		FROM tasks
 		ORDER BY id DESC LIMIT ?`, limit)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	defer rows.Close()
 	var out []LoomTask
@@ -381,12 +387,12 @@ func resolveTaskTarget(t *LoomTask, st State) {
 	// 3. Fallback by task kind to Loom's configured output locations.
 	if t.Kind == "extract" {
 		if strings.Contains(t.Detail, "本地") || t.Stage == "local_extract" {
+			t.ResolvedBackend = "local"
 			if st.LocalExtractOutput != "" {
-				t.ResolvedBackend = "local"
 				t.ResolvedRef = st.LocalExtractOutput
 				t.ResolvedLabel = st.LocalExtractOutput
-				return
 			}
+			return
 		}
 		if st.ExtractOutputCID != "" && st.ExtractOutputCID != "0" {
 			t.ResolvedBackend = "p115"
