@@ -25,7 +25,6 @@ import (
 	"github.com/zaiwuli/loom-sorter/internal/handoff"
 	"github.com/zaiwuli/loom-sorter/internal/id"
 	"github.com/zaiwuli/loom-sorter/internal/loombridge"
-	"github.com/zaiwuli/loom-sorter/internal/ocr"
 	"github.com/zaiwuli/loom-sorter/internal/rules"
 	"github.com/zaiwuli/loom-sorter/internal/scanner"
 	"github.com/zaiwuli/loom-sorter/internal/storage"
@@ -36,14 +35,11 @@ type AppSettings struct {
 	LocalMediaRoot     string `json:"local_media_root"`
 	LocalLibraryRoot   string `json:"local_library_root"`
 	P115LibraryRootCID string `json:"p115_library_root_cid"`
-	P115AuthSource     string `json:"p115_auth_source"` // loom | manual
 	P115AccessMode     string `json:"p115_access_mode"` // auto | cd2 | p115
 	// NotifyViaLoom gates forwarding Sorter notifications through Loom's
 	// configured channels. Nil means enabled (default true).
 	NotifyViaLoom *bool `json:"notify_via_loom,omitempty"`
 	TrashRetentionDays int    `json:"trash_retention_days"`
-	OCRURL             string `json:"ocr_url"`
-	P115CookieSealed   string `json:"p115_cookie_sealed,omitempty"`
 }
 
 // Server wires together all loom-sorter subsystems behind a single HTTP mux.
@@ -77,7 +73,6 @@ type Server struct {
 	// allowLoopbackLinks permits loopback loom_url values (same-host
 	// non-Docker deployments / tests). Default false.
 	allowLoopbackLinks bool
-	ocrClient    *ocr.Client
 	previewMu    sync.RWMutex
 	previewSnaps map[string]cachedPreviewSnap
 
@@ -109,14 +104,13 @@ func NewServer(cfg config.Config, store *storage.Store, webFS fs.FS) (*Server, e
 	// keeps no local governor or gateway anymore. See P115架构方案.md scheme B.
 
 	s.previewSnaps = make(map[string]cachedPreviewSnap)
-	s.bridge = loombridge.New(cfg.EffectiveLoomDataDir(), cfg.LoomSecretKey, func(_, cur loombridge.State) {
+	s.bridge = loombridge.New(cfg.EffectiveLoomDataDir(), func(_, cur loombridge.State) {
 		s.applyLoomBridgeState(cur)
 	})
 	s.bridge.SetOnTasksChange(func(cur loombridge.State) {
 		if s.bus != nil {
 			s.bus.Publish("loom.bridge", map[string]any{
 				"available":         cur.Available,
-				"has_p115_cookie":   cur.HasP115Cookie,
 				"circuit_open":      cur.CircuitOpen,
 				"active_task_count": cur.ActiveTaskCount,
 			})
@@ -173,7 +167,6 @@ func (s *Server) loadAppSettings() AppSettings {
 		LocalLibraryRoot:   s.cfg.MediaRoot,
 		P115LibraryRootCID: "0",
 		TrashRetentionDays: s.cfg.TrashRetentionDays,
-		OCRURL:             s.cfg.OCRURL,
 	}
 	_, _ = s.store.GetJSON("app_settings", &st)
 	if st.LocalMediaRoot == "" {
@@ -193,11 +186,6 @@ func (s *Server) loadAppSettings() AppSettings {
 	if st.TrashRetentionDays < 7 || st.TrashRetentionDays > 90 {
 		st.TrashRetentionDays = 30
 	}
-	// Manual-cookie auth is retired (115 is hosted by Loom): normalize any
-	// legacy stored cookie away in the returned copy; the next settings
-	// save persists the cleaned state.
-	st.P115CookieSealed = ""
-	st.P115AuthSource = "loom"
 	if st.NotifyViaLoom == nil {
 		v := true
 		st.NotifyViaLoom = &v
@@ -352,7 +340,6 @@ func (s *Server) applyLoomBridgeState(br loombridge.State) {
 	if s.bus != nil {
 		s.bus.Publish("loom.bridge", map[string]any{
 			"available":         br.Available,
-			"has_p115_cookie":   br.HasP115Cookie,
 			"circuit_open":      br.CircuitOpen,
 			"active_task_count": br.ActiveTaskCount,
 		})
@@ -529,7 +516,6 @@ func (s *Server) reloadBackends() {
 	s.cd2BE = newCD2BE
 	s.p115BE = p115BE
 	s.p115Source = p115Src
-	s.ocrClient = ocr.NewClient(st.OCRURL)
 	s.mu.Unlock()
 	if oldCD2Cli != nil {
 		_ = oldCD2Cli.Close()
@@ -768,7 +754,6 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	hasP115BE := s.p115BE != nil
 	cd2Connected := s.cd2BE != nil
-	ocrOn := s.ocrClient != nil && s.ocrClient.Enabled()
 	s.mu.RUnlock()
 	st, stFresh := s.loomP115Status(r.Context())
 	p115Connected := hasP115BE && stFresh && st != nil && st.Connected
@@ -779,7 +764,6 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"cd2_connected":  cd2Connected,
 		"p115_connected": p115Connected,
 		"p115_risk":      loomP115RiskMap(st),
-		"ocr_enabled":    ocrOn,
 		"ts":             id.NowUTC(),
 	})
 }
@@ -837,7 +821,6 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"cd2_library_root":      cd2St.LibraryRoot,
 		"p115_connected":        p115Connected,
 		"p115_source":           p115Src,
-		"p115_auth_source":      st.P115AuthSource,
 		"p115_access_mode":      st.P115AccessMode,
 		"effective_115_backend": eff115,
 		"p115_risk":             loomP115RiskMap(p115St),
@@ -947,13 +930,10 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 			"local_media_root":      st.LocalMediaRoot,
 			"local_library_root":    st.LocalLibraryRoot,
 			"p115_library_root_cid": st.P115LibraryRootCID,
-			"p115_auth_source":      st.P115AuthSource,
 			"p115_access_mode":      st.P115AccessMode,
 			"effective_115_backend": s.effective115Backend(),
 			"trash_retention_days":  st.TrashRetentionDays,
-			"ocr_url":               st.OCRURL,
 			"notify_via_loom":       st.NotifyViaLoom == nil || *st.NotifyViaLoom,
-			"has_p115_cookie":       false,
 			"p115_source":           p115Src,
 		},
 		"handoff": map[string]any{
@@ -1001,10 +981,8 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 			LocalMediaRoot     *string `json:"local_media_root"`
 			LocalLibraryRoot   *string `json:"local_library_root"`
 			P115LibraryRootCID *string `json:"p115_library_root_cid"`
-			P115AuthSource     *string `json:"p115_auth_source"`
 			P115AccessMode     *string `json:"p115_access_mode"`
 			TrashRetentionDays *int    `json:"trash_retention_days"`
-			OCRURL             *string `json:"ocr_url"`
 			NotifyViaLoom      *bool   `json:"notify_via_loom"`
 		} `json:"app"`
 		Handoff *struct {
@@ -1108,23 +1086,12 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		if body.App.P115LibraryRootCID != nil {
 			cur.P115LibraryRootCID = *body.App.P115LibraryRootCID
 		}
-		if body.App.P115AuthSource != nil && (*body.App.P115AuthSource == "loom" || *body.App.P115AuthSource == "manual") {
-			cur.P115AuthSource = *body.App.P115AuthSource
-		}
 		if body.App.P115AccessMode != nil && (*body.App.P115AccessMode == "auto" || *body.App.P115AccessMode == "cd2" || *body.App.P115AccessMode == "p115") {
 			cur.P115AccessMode = *body.App.P115AccessMode
 		}
 		if body.App.TrashRetentionDays != nil && *body.App.TrashRetentionDays >= 7 && *body.App.TrashRetentionDays <= 90 {
 			cur.TrashRetentionDays = *body.App.TrashRetentionDays
 		}
-		if body.App.OCRURL != nil {
-			cur.OCRURL = strings.TrimRight(strings.TrimSpace(*body.App.OCRURL), "/")
-		}
-		// Manual 115 Cookie is retired: always clear any legacy sealed value
-		// on save (Loom owns the 115 connection and circuit state). Any
-		// p115_cookie sent by older clients is ignored.
-		cur.P115CookieSealed = ""
-		cur.P115AuthSource = "loom"
 		if body.App.NotifyViaLoom != nil {
 			v := *body.App.NotifyViaLoom
 			cur.NotifyViaLoom = &v
