@@ -12,6 +12,7 @@ const emit = defineEmits(['toast', 'organize-task', 'open-workbench', 'open-reco
 const loading = ref(false)
 const data = ref({ available: false, items: [], stats: {} })
 const sortFilter = ref('pending') // pending | sorted | ignored | all
+const kindFilter = ref('') // '' | extract | offline
 const onlyDone = ref(true)
 const query = ref('')
 const busyId = ref(null)
@@ -80,6 +81,7 @@ const filteredItems = computed(() => {
   const q = query.value.trim().toLowerCase()
   return mergedItems.value.filter((t) => {
     if (onlyDone.value && t.status !== 'done') return false
+    if (kindFilter.value && t.kind !== kindFilter.value) return false
     const st = t.sort_status || 'pending'
     if (sortFilter.value !== 'all' && st !== sortFilter.value) return false
     if (q) {
@@ -284,35 +286,53 @@ onMounted(async () => {
       </div>
     </section>
 
+    <!-- 4-Item Unified Clickable Summary Strip (matching Loom TaskCenterView) -->
+    <div v-if="!focusedTaskId" class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      <button
+        v-for="c in [
+          { k: 'pending', label: '待整理', val: counts.pending, icon: 'clock', tone: 'text-amber-600 dark:text-amber-400 bg-amber-500/10' },
+          { k: 'sorted', label: '已整理', val: counts.sorted, icon: 'check', tone: 'text-emerald-600 dark:text-emerald-400 bg-emerald-500/10' },
+          { k: 'ignored', label: '不整理', val: counts.ignored, icon: 'x', tone: 'text-slate-600 dark:text-slate-400 bg-slate-500/10' },
+          { k: 'all', label: '全部任务', val: counts.all, icon: 'layers', tone: 'text-sky-600 dark:text-sky-400 bg-sky-500/10' }
+        ]"
+        :key="c.k"
+        type="button"
+        :aria-pressed="sortFilter === c.k"
+        class="loom-panel rounded-xl px-4 py-3 text-left flex items-center justify-between gap-3 transition-colors duration-150 hover:border-strong cursor-pointer"
+        :class="sortFilter === c.k ? 'border-accent ring-1 ring-inset ring-accent bg-accent/[0.03]' : ''"
+        @click="sortFilter = c.k"
+      >
+        <div class="min-w-0">
+          <div class="text-xs font-medium text-ink-muted truncate">{{ c.label }}</div>
+          <div class="text-2xl font-semibold font-mono num-tabular text-ink mt-0.5">{{ c.val }}</div>
+        </div>
+        <div class="w-8 h-8 rounded-lg flex items-center justify-center shrink-0" :class="c.tone">
+          <PluginIcon :icon="c.icon" class="w-4 h-4" />
+        </div>
+      </button>
+    </div>
+
     <!-- Filter & Search Bar -->
     <section v-if="!focusedTaskId" class="loom-panel rounded-xl overflow-hidden">
       <div class="px-4 py-3 border-b border-subtle flex items-center justify-between gap-2.5 flex-wrap">
-        <div class="flex items-center gap-2 flex-wrap">
+        <div class="flex items-center gap-2 flex-1 min-w-[240px] flex-wrap">
           <div class="inline-flex p-0.5 rounded-lg bg-subtle border border-subtle text-xs shrink-0">
             <button
-              v-for="f in [
-                { v: 'pending', l: `待整理 (${counts.pending})` },
-                { v: 'sorted', l: `已整理 (${counts.sorted})` },
-                { v: 'ignored', l: `不整理 (${counts.ignored})` },
-                { v: 'all', l: `全部 (${counts.all})` }
+              v-for="k in [
+                { v: '', l: '全部任务' },
+                { v: 'extract', l: '解压任务' },
+                { v: 'offline', l: '离线任务' }
               ]"
-              :key="f.v"
+              :key="k.v"
               type="button"
               class="h-7 px-2.5 rounded-md font-medium whitespace-nowrap transition-colors cursor-pointer"
-              :class="sortFilter === f.v ? 'bg-surface text-accent font-semibold shadow-sm' : 'text-ink-secondary hover:text-ink'"
-              @click="sortFilter = f.v"
+              :class="kindFilter === k.v ? 'bg-surface text-accent font-semibold shadow-sm' : 'text-ink-secondary hover:text-ink'"
+              @click="kindFilter = k.v"
             >
-              {{ f.l }}
+              {{ k.l }}
             </button>
           </div>
-          <label class="inline-flex items-center gap-1.5 text-xs text-ink-secondary cursor-pointer select-none px-1">
-            <input v-model="onlyDone" type="checkbox" class="w-3.5 h-3.5 accent-[rgb(var(--accent))]" />
-            <span>只看已完成</span>
-          </label>
-        </div>
-
-        <div class="flex items-center gap-2">
-          <div class="relative w-48 sm:w-56">
+          <div class="relative flex-1 min-w-[180px] max-w-xs">
             <PluginIcon icon="search" class="w-3.5 h-3.5 text-ink-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input v-model="query" placeholder="搜索任务名称..." class="w-full h-8 pl-8 pr-7 rounded-lg text-sm border border-subtle bg-subtle/60 focus:bg-surface focus:border-accent focus:outline-none transition-colors" />
             <button
@@ -325,6 +345,13 @@ onMounted(async () => {
               <PluginIcon icon="x" class="w-3 h-3" />
             </button>
           </div>
+          <label class="inline-flex items-center gap-1.5 text-xs text-ink-secondary cursor-pointer select-none px-1">
+            <input v-model="onlyDone" type="checkbox" class="w-3.5 h-3.5 accent-[rgb(var(--accent))]" />
+            <span>只看已完成</span>
+          </label>
+        </div>
+
+        <div class="flex items-center gap-2 shrink-0">
           <button type="button" title="同步云锦解压清单（立即拉取；按当前处理策略排队或生成待确认计划）" class="h-8 px-2.5 rounded-lg border border-subtle bg-surface hover:border-strong text-ink-secondary flex items-center justify-center gap-1 text-xs cursor-pointer disabled:opacity-50" :disabled="syncingHandoff" @click="syncHandoff">
             <PluginIcon icon="inbox" class="w-3.5 h-3.5" :class="syncingHandoff ? 'animate-spin' : ''" />
             <span class="hidden sm:inline">同步清单</span>

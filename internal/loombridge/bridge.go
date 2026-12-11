@@ -343,7 +343,7 @@ func queryAllTasks(ctx context.Context, db *sql.DB, limit int) []LoomTask {
 		FROM tasks
 		ORDER BY id DESC LIMIT ?`, limit)
 	if err != nil {
-		return nil, nil
+		return nil
 	}
 	defer rows.Close()
 	var out []LoomTask
@@ -487,4 +487,3 @@ func resolveLocalAliasPath(ref string, st State) string {
 	}
 	return ""
 }
-
