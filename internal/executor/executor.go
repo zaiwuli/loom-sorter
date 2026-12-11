@@ -198,7 +198,7 @@ func (e *Executor) RecoverInterruptedRuns(ctx context.Context, backends map[stri
 				}
 			}
 			if resolvedPhase == "failed" {
-				jErr = &storage.JournalErr{Code: "CRASH_RECOVERY_UNCONFIRMED", Message: "unclosed intent during crash recovery"}
+				jErr = &storage.JournalErr{Code: "CRASH_RECOVERY_UNCONFIRMED", Message: "unclosed intent during crash recovery", Uncertain: true}
 			}
 			_ = e.Store.AppendJournal(storage.JournalEntry{
 				Run:        r.ID,
@@ -577,15 +577,25 @@ func (e *Executor) executeOne(ctx context.Context, be adapter.Backend, libraryRo
 	switch op.OpType {
 	case "mkdir":
 		rootRef := storage.BackendRef{Path: libraryRoot}
+		parentStr := libraryRoot
 		if be.Kind() == "p115" {
 			rootRef = storage.BackendRef{FID: strings.TrimPrefix(libraryRoot, "cid:")}
+		}
+		if op.RuleID == "rollback" {
+			if be.Kind() == "p115" && op.DstParentRef.FID != "" {
+				rootRef = op.DstParentRef
+				parentStr = op.DstParentRef.RefString()
+			} else if be.Kind() != "p115" && op.DstParentRef.Path != "" {
+				rootRef = op.DstParentRef
+				parentStr = op.DstParentRef.Path
+			}
 		}
 		ref, err := be.EnsureDir(ctx, rootRef, op.DstName)
 		if err != nil {
 			return "failed", nil, err
 		}
 		dirCache[op.DstName] = ref
-		actual := &storage.JournalRef{Ref: ref.RefString(), Parent: libraryRoot, Name: op.DstName}
+		actual := &storage.JournalRef{Ref: ref.RefString(), Parent: parentStr, Name: op.DstName}
 		return "applied", actual, nil
 
 	case "move", "rename", "move_rename", "merge_into", "trash", "quarantine":

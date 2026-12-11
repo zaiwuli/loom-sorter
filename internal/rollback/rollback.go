@@ -62,7 +62,8 @@ func BuildRollbackPlan(ctx context.Context, store *storage.Store, be adapter.Bac
 			ent := appliedBySeq[seq]
 			if ent.Op == "mkdir" && ent.Actual != nil {
 				for oSeq, oEnt := range appliedBySeq {
-					if oEnt.Op != "mkdir" && oEnt.Actual != nil && strings.Contains(oEnt.Actual.Parent, ent.Actual.Name) {
+					if oEnt.Op != "mkdir" && oEnt.Actual != nil && ent.Actual.Ref != "" &&
+						(oEnt.Actual.Parent == ent.Actual.Ref || strings.HasPrefix(oEnt.Actual.Parent, ent.Actual.Ref+"/") || strings.HasPrefix(oEnt.Actual.Parent, ent.Actual.Ref+"\\")) {
 						selected[oSeq] = true
 					}
 				}
