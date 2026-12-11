@@ -327,10 +327,7 @@ func (c *CD2Backend) Purge(ctx context.Context, ref storage.BackendRef) error {
 	}
 	target := CleanCD2Path(ref.Path)
 	if _, err := c.Client.DeleteFilePermanently(ctx, target); err != nil {
-		// Fallback to DeleteFile if provider doesn't support permanent delete directly
-		if _, err2 := c.Client.DeleteFile(ctx, target); err2 != nil {
-			return err
-		}
+		return fmt.Errorf("cd2 permanent delete failed (refusing silent downgrade): %w", err)
 	}
 	c.InvalidateDirCache(target, CleanCD2Path(path.Dir(target)))
 	return nil

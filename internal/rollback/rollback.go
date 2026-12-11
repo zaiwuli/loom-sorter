@@ -215,8 +215,10 @@ func BuildPurgePlan(backend, libraryRoot, trashRunID string) (storage.PlanRecord
 			root = "/"
 		}
 		srcRef = storage.BackendRef{Path: root + "/.sorter-trash/" + trashRunID}
+	} else if backend == "p115" {
+		return storage.PlanRecord{}, fmt.Errorf("NOT_SUPPORTED: p115 回收站永久清理暂未开放，防止误删非回收站文件")
 	} else {
-		srcRef = storage.BackendRef{FID: trashRunID, ParentCID: libraryRoot}
+		return storage.PlanRecord{}, fmt.Errorf("UNSUPPORTED_BACKEND: %s", backend)
 	}
 	planID := id.NewULID()
 	ops := []storage.PlanOperation{{

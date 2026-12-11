@@ -151,6 +151,10 @@ func (s *Server) handleBuildPurgePlan(w http.ResponseWriter, r *http.Request) {
 			body.LibraryRoot = st.LocalLibraryRoot
 		}
 	}
+	if body.Backend == "p115" {
+		writeErr(w, http.StatusNotImplemented, "NOT_SUPPORTED", "p115 回收站永久清理暂未开放，请直接在 115 回收站中手动清理")
+		return
+	}
 	plan, err := rollback.BuildPurgePlan(body.Backend, body.LibraryRoot, body.TrashRunID)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "PURGE_PLAN_ERROR", err.Error())

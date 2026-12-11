@@ -361,7 +361,7 @@ func (e *Executor) Execute(ctx context.Context, plan storage.PlanRecord, be adap
 		if opErr != nil {
 			jErr = &storage.JournalErr{Code: classifyErrCode(opErr), Message: sanitizeErrorMsg(opErr.Error())}
 		}
-		_ = e.Store.AppendJournal(storage.JournalEntry{
+		if jSaveErr := e.Store.AppendJournal(storage.JournalEntry{
 			Run:        run.ID,
 			Seq:        effOp.Seq,
 			Phase:      phase,
@@ -373,7 +373,14 @@ func (e *Executor) Execute(ctx context.Context, plan storage.PlanRecord, be adap
 			Actual:     actual,
 			Reversible: effOp.Reversible,
 			Err:        jErr,
-		})
+		}); jSaveErr != nil {
+			run.Status = "persistence_failed"
+			run.EndedAt = id.NowUTC()
+			_ = e.Store.SaveRun(run)
+			_ = e.Store.UpdatePlanStatus(plan.ID, run.Status, "", "")
+			e.publish("run.finished", run)
+			return run, fmt.Errorf("persist journal seq=%d: %w", effOp.Seq, jSaveErr)
+		}
 
 		switch phase {
 		case "applied":
@@ -459,7 +466,9 @@ func (e *Executor) Execute(ctx context.Context, plan storage.PlanRecord, be adap
 
 	// Incremental LibraryIndex update (S-SAF-15)
 	if len(newIndexEntries) > 0 {
-		_ = e.Store.UpsertLibraryIndex(newIndexEntries)
+		if idxErr := e.Store.UpsertLibraryIndex(newIndexEntries); idxErr != nil {
+			run.Status = "persistence_failed"
+		}
 	}
 
 	if run.Status == "running" {
@@ -470,8 +479,12 @@ func (e *Executor) Execute(ctx context.Context, plan storage.PlanRecord, be adap
 		}
 	}
 	run.EndedAt = id.NowUTC()
-	_ = e.Store.SaveRun(run)
-	_ = e.Store.UpdatePlanStatus(plan.ID, run.Status, "", "")
+	if saveErr := e.Store.SaveRun(run); saveErr != nil {
+		return run, fmt.Errorf("save run %s: %w", run.ID, saveErr)
+	}
+	if planErr := e.Store.UpdatePlanStatus(plan.ID, run.Status, "", ""); planErr != nil {
+		return run, fmt.Errorf("update plan status %s: %w", plan.ID, planErr)
+	}
 	e.publish("run.finished", run)
 	return run, nil
 }

@@ -88,11 +88,12 @@ func (s *Server) verifyIncomingLinkSecret(r *http.Request) bool {
 	cfg := s.loadLoomLinkConfig()
 	expected := s.linkSecret(cfg)
 	if expected == "" {
-		return true
+		// Fail-closed: require a configured pairing secret.
+		return false
 	}
 	got := strings.TrimSpace(r.Header.Get("X-Link-Secret"))
 	if got == "" {
-		got = strings.TrimSpace(r.URL.Query().Get("secret"))
+		return false
 	}
 	return subtle.ConstantTimeCompare([]byte(got), []byte(expected)) == 1
 }
@@ -274,7 +275,7 @@ func (s *Server) handlePairWithLoom(w http.ResponseWriter, r *http.Request) {
 		Secret       string `json:"secret"`
 		OnNotifyMode string `json:"on_notify_mode"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&body)
 
 	cur := s.loadLoomLinkConfig()
 	loomURL := strings.TrimSpace(body.LoomURL)
@@ -299,6 +300,10 @@ func (s *Server) handlePairWithLoom(w http.ResponseWriter, r *http.Request) {
 	secret := strings.TrimSpace(body.Secret)
 	if secret == "" {
 		secret = s.linkSecret(cur)
+	}
+	if secret == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "请填写配对码（需与 Loom 端保持一致）"})
+		return
 	}
 
 	// Call Loom's handshake endpoint
@@ -401,7 +406,7 @@ func (s *Server) handleLinkHandshake(w http.ResponseWriter, r *http.Request) {
 		OfflineCID        string `json:"offline_cid"`
 		OfflineName       string `json:"offline_name"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&body)
 
 	cur := s.loadLoomLinkConfig()
 	if u, err := normalizeHTTPURL(body.LoomURL); err == nil && u != "" {
@@ -479,8 +484,25 @@ func (s *Server) handleLinkNotify(w http.ResponseWriter, r *http.Request) {
 		CreatedAt         int64  `json:"created_at"`
 		UpdatedAt         int64  `json:"updated_at"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	cfg := s.loadLoomLinkConfig()
+	if !cfg.Enabled {
+		writeErr(w, http.StatusConflict, "LINK_DISABLED", "Loom 联动未启用")
+		return
+	}
+	if body.Event != "" && body.Event != "task_done" {
+		writeErr(w, http.StatusBadRequest, "INVALID_EVENT", "仅支持 task_done 事件")
+		return
+	}
+	if body.TaskID <= 0 {
+		writeErr(w, http.StatusBadRequest, "INVALID_TASK_ID", "task_id 必须大于 0")
+		return
+	}
+	if body.Status != "" && body.Status != "done" {
+		writeErr(w, http.StatusBadRequest, "INVALID_STATUS", "仅接受 status=done 的完成通知")
 		return
 	}
 
@@ -498,7 +520,26 @@ func (s *Server) handleLinkNotify(w http.ResponseWriter, r *http.Request) {
 		body.Kind = "extract"
 	}
 
-	cfg := s.loadLoomLinkConfig()
+	// Idempotent dedup by task_id + updated_at to prevent duplicate auto-sort triggers.
+	dedupKey := fmt.Sprintf("%d:%d", body.TaskID, body.UpdatedAt)
+	var seenMap map[string]int64
+	_, _ = s.store.GetJSON("link_notify_dedup", &seenMap)
+	if seenMap == nil {
+		seenMap = map[string]int64{}
+	}
+	isDup := seenMap[dedupKey] > 0
+	if !isDup {
+		seenMap[dedupKey] = nowUnix
+		if len(seenMap) > 500 {
+			for k, ts := range seenMap {
+				if nowUnix-ts > 7*86400 {
+					delete(seenMap, k)
+				}
+			}
+		}
+		_ = s.store.SetJSON("link_notify_dedup", seenMap)
+	}
+
 	if body.CloudRootName != "" {
 		cfg.CloudRootName = body.CloudRootName
 	}
@@ -542,13 +583,14 @@ func (s *Server) handleLinkNotify(w http.ResponseWriter, r *http.Request) {
 	})
 
 	// Respect user's anti-risk policy: queue_only does ZERO cloud scanning!
-	if cfg.OnNotifyMode == "auto_preview" || cfg.OnNotifyMode == "auto_safe" {
+	if !isDup && (cfg.OnNotifyMode == "auto_preview" || cfg.OnNotifyMode == "auto_safe") {
 		go s.handleAutoSortForLinkedTask(task, cfg.OnNotifyMode)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":             true,
 		"accepted":       true,
+		"deduped":        isDup,
 		"on_notify_mode": cfg.OnNotifyMode,
 		"task_id":        task.ID,
 	})

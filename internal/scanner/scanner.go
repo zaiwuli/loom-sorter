@@ -147,7 +147,6 @@ func (sc *Scanner) runScan(ctx context.Context, be adapter.Backend, rs *rules.Ru
 		}
 
 		cur := job.Cursor.Queue[0]
-		job.Cursor.Queue = job.Cursor.Queue[1:]
 
 		var listRef storage.BackendRef
 		if be.Kind() == "local" || be.Kind() == "cd2" {
@@ -158,9 +157,8 @@ func (sc *Scanner) runScan(ctx context.Context, be adapter.Backend, rs *rules.Ru
 
 		entries, err := be.ListDir(ctx, listRef)
 		job.Cursor.Requests++
-		dirsThisPass++
-		job.Cursor.DirsVisited++
 		if err != nil {
+			// Keep cur at the head of Queue so resuming after transient failure never drops this directory.
 			job.Status = "failed"
 			job.ErrorMsg = err.Error()
 			job.UpdatedAt = id.NowUTC()
@@ -170,6 +168,9 @@ func (sc *Scanner) runScan(ctx context.Context, be adapter.Backend, rs *rules.Ru
 			}
 			return job, storage.Snapshot{}, err
 		}
+		job.Cursor.Queue = job.Cursor.Queue[1:]
+		dirsThisPass++
+		job.Cursor.DirsVisited++
 
 		includeHidden := rs != nil && rs.Defaults.IncludeHidden
 		for _, e := range entries {

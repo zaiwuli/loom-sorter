@@ -226,31 +226,68 @@ func (c *Consumer) PollPendingManifests(ctx context.Context) ([]Manifest, error)
 	return pending, nil
 }
 
-func (c *Consumer) fetchManifestsAPI(ctx context.Context, cfg Config) ([]Manifest, error) {
-	u := strings.TrimRight(cfg.LoomURL, "/") + "/api/v1/handoff/manifests?limit=100"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, err
-	}
+func (c *Consumer) attachLoomAuth(req *http.Request, cfg Config) {
 	if tok, err := c.Store.Unseal(cfg.LoomTokenEnc); err == nil && tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
+		return
 	}
-	resp, err := c.HTTPClient.Do(req)
-	if err != nil {
-		return nil, err
+	var linkCfg struct {
+		SecretSealed string `json:"secret_sealed"`
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("loom handoff api status %d", resp.StatusCode)
+	if ok, _ := c.Store.GetJSON("loom_link_config", &linkCfg); ok && linkCfg.SecretSealed != "" {
+		if sec, err := c.Store.Unseal(linkCfg.SecretSealed); err == nil && strings.TrimSpace(sec) != "" {
+			req.Header.Set("X-Link-Secret", strings.TrimSpace(sec))
+		}
 	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
-	var payload struct {
-		Items []Manifest `json:"items"`
+}
+
+func (c *Consumer) fetchManifestsAPI(ctx context.Context, cfg Config) ([]Manifest, error) {
+	base := strings.TrimRight(cfg.LoomURL, "/") + "/api/v1/handoff/manifests?limit=100"
+	var all []Manifest
+	cursor := ""
+	seen := make(map[string]bool)
+	for page := 0; page < 50; page++ {
+		u := base
+		if cursor != "" {
+			u += "&after=" + cursor
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return nil, err
+		}
+		c.attachLoomAuth(req, cfg)
+		resp, err := c.HTTPClient.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("loom handoff api status %d", resp.StatusCode)
+		}
+		if readErr != nil {
+			return nil, readErr
+		}
+		var payload struct {
+			Items []Manifest `json:"items"`
+			Next  string     `json:"next"`
+		}
+		if err := json.Unmarshal(body, &payload); err != nil {
+			return nil, err
+		}
+		for _, m := range payload.Items {
+			if m.ManifestID != "" && !seen[m.ManifestID] {
+				seen[m.ManifestID] = true
+				all = append(all, m)
+			}
+		}
+		nextCursor := strings.TrimSpace(payload.Next)
+		if nextCursor == "" || nextCursor == cursor || len(payload.Items) == 0 {
+			break
+		}
+		cursor = nextCursor
 	}
-	if err := json.Unmarshal(body, &payload); err != nil {
-		return nil, err
-	}
-	return payload.Items, nil
+	return all, nil
 }
 
 // FetchLoomStatus queries GET /api/v1/handoff/status for H-05 coordination.
@@ -264,9 +301,7 @@ func (c *Consumer) FetchLoomStatus(ctx context.Context) (*LoomStatus, error) {
 	if err != nil {
 		return nil, err
 	}
-	if tok, err := c.Store.Unseal(cfg.LoomTokenEnc); err == nil && tok != "" {
-		req.Header.Set("Authorization", "Bearer "+tok)
-	}
+	c.attachLoomAuth(req, cfg)
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
 		return nil, err
@@ -285,7 +320,10 @@ func (c *Consumer) FetchLoomStatus(ctx context.Context) (*LoomStatus, error) {
 // IsLoomCircuitOpen implements executor.LoomCircuitChecker (H-05).
 func (c *Consumer) IsLoomCircuitOpen(ctx context.Context) (bool, string) {
 	st, err := c.FetchLoomStatus(ctx)
-	if err != nil || st == nil {
+	if err != nil {
+		return true, "loom_status_unknown"
+	}
+	if st == nil {
 		return false, ""
 	}
 	if st.P115.Circuit == "open" {

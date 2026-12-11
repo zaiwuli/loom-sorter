@@ -232,7 +232,7 @@ func (s *Store) SetJSON(key string, src any) error {
 	return s.SetKV(key, string(b))
 }
 
-// backupBeforeMigration copies sorter.db before applying forward schema migrations (S-DM-05).
+// backupBeforeMigration creates a WAL-consistent SQLite backup via VACUUM INTO before applying forward migrations (S-DM-05).
 func (s *Store) backupBeforeMigration(fromVer, toVer int) error {
 	info, err := os.Stat(s.dbPath)
 	if err != nil || info.Size() == 0 {
@@ -244,16 +244,10 @@ func (s *Store) backupBeforeMigration(fromVer, toVer int) error {
 	}
 	name := fmt.Sprintf("sorter-v%d-to-v%d-%s.db", fromVer, toVer, id.NewULID())
 	dstPath := filepath.Join(backupDir, name)
-	src, err := os.Open(s.dbPath)
-	if err != nil {
-		return err
+	escaped := strings.ReplaceAll(filepath.ToSlash(dstPath), "'", "''")
+	if _, err := s.writeDB.Exec(fmt.Sprintf("VACUUM INTO '%s'", escaped)); err != nil {
+		return fmt.Errorf("vacuum backup failed: %w", err)
 	}
-	defer src.Close()
-	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
-	}
-	defer dst.Close()
-	_, err = io.Copy(dst, src)
-	return err
+	_ = os.Chmod(dstPath, 0o600)
+	return nil
 }
