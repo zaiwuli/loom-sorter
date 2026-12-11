@@ -303,6 +303,11 @@ func (s *Server) loadHandoffConfig() handoff.Config {
 	if strings.TrimSpace(hc.LoomURL) == "" {
 		hc.LoomURL = s.cfg.LoomURL
 	}
+	if strings.TrimSpace(hc.LoomURL) == "" {
+		if linkCfg := s.loadLoomLinkConfig(); linkCfg.Enabled && strings.TrimSpace(linkCfg.LoomURL) != "" {
+			hc.LoomURL = linkCfg.LoomURL
+		}
+	}
 	if hc.LoomTokenEnc == "" && s.cfg.LoomToken != "" {
 		if sealed, err := s.store.Seal(s.cfg.LoomToken); err == nil {
 			hc.LoomTokenEnc = sealed
@@ -1104,7 +1109,20 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		cur := s.loadHandoffConfig()
 		cur.Enabled = body.Handoff.Enabled
 		cur.HandoffDir = strings.TrimSpace(body.Handoff.HandoffDir)
-		cur.LoomURL = strings.TrimRight(strings.TrimSpace(body.Handoff.LoomURL), "/")
+		rawLoomURL := strings.TrimSpace(body.Handoff.LoomURL)
+		if rawLoomURL != "" {
+			normURL, err := normalizeHTTPURL(rawLoomURL)
+			if err == nil {
+				err = validateLinkURLHost(normURL, s.allowLoopbackLinks)
+			}
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, "INVALID_LOOM_URL", err.Error())
+				return
+			}
+			cur.LoomURL = normURL
+		} else {
+			cur.LoomURL = ""
+		}
 		if body.Handoff.PollMinutes > 0 {
 			cur.PollMinutes = body.Handoff.PollMinutes
 		}
