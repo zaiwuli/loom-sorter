@@ -79,13 +79,6 @@ func noRedirectClient(timeout time.Duration) *http.Client {
 	}}
 }
 
-func (s *Server) saveLoomLinkConfig(cfg LoomLinkConfig) error {
-	s.linkCfgMu.Lock()
-	defer s.linkCfgMu.Unlock()
-	cfg.OnNotifyMode = normalizeNotifyMode(cfg.OnNotifyMode)
-	return s.store.SetJSON("loom_link_config", cfg)
-}
-
 // validateLinkURLHost rejects URLs whose host is loopback/metadata or which
 // embed credentials/query/fragment — the adopted loom_url must never point
 // the backend at arbitrary internal services via a pairing handshake.
