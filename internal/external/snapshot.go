@@ -64,6 +64,7 @@ func ExportSnapshot(snap storage.Snapshot, rs *rules.RuleSet, analysis analyzer.
 	}
 
 	items := make([]ExportedItem, 0, len(snap.Items))
+	redactedRelByID := make(map[string]string, len(snap.Items))
 	for _, it := range snap.Items {
 		name := it.Name
 		rel := it.RelPath
@@ -91,6 +92,7 @@ func ExportSnapshot(snap storage.Snapshot, rs *rules.RuleSet, analysis analyzer.
 		if redaction == "none" {
 			ei.SHA1 = it.SHA1
 		}
+		redactedRelByID[it.ItemID] = rel
 		items = append(items, ei)
 	}
 
@@ -118,6 +120,32 @@ func ExportSnapshot(snap storage.Snapshot, rs *rules.RuleSet, analysis analyzer.
 		}
 	}
 
+	var duplicates []analyzer.DuplicateSummary
+	if len(analysis.Duplicates) > 0 {
+		duplicates = make([]analyzer.DuplicateSummary, 0, len(analysis.Duplicates))
+		for _, d := range analysis.Duplicates {
+			switch redaction {
+			case "names-hashed":
+				d.RelPath = redactPathHashed(d.RelPath, false)
+				if d.MatchedRef != "" {
+					d.MatchedRef = redactPathHashed(d.MatchedRef, false)
+				}
+				d.SHA1 = ""
+			case "structure-only":
+				if r, ok := redactedRelByID[d.ItemID]; ok {
+					d.RelPath = r
+				} else {
+					d.RelPath = d.ItemID
+				}
+				if d.MatchedRef != "" {
+					d.MatchedRef = "redacted:" + id.SHA256Hex([]byte(d.MatchedRef))[:12]
+				}
+				d.SHA1 = ""
+			}
+			duplicates = append(duplicates, d)
+		}
+	}
+
 	doc := SnapshotExport{
 		Schema:        SnapshotSchemaV1,
 		ExportedAt:    id.NowUTC(),
@@ -127,7 +155,7 @@ func ExportSnapshot(snap storage.Snapshot, rs *rules.RuleSet, analysis analyzer.
 		RulesSnapshot: rs,
 		YearOverrides: yovs,
 		EmptyDirs:     emptyDirs,
-		Duplicates:    analysis.Duplicates,
+		Duplicates:    duplicates,
 		Items:         items,
 	}
 
@@ -317,9 +345,15 @@ func parseTreeLine(line string) (int, string) {
 	depth := 0
 	for {
 		switch {
-		case strings.HasPrefix(s, "|  ") || strings.HasPrefix(s, "│  ") || strings.HasPrefix(s, "   "):
+		case strings.HasPrefix(s, "|  "):
 			depth++
-			s = s[len(s[:3]):]
+			s = strings.TrimPrefix(s, "|  ")
+		case strings.HasPrefix(s, "│  "):
+			depth++
+			s = strings.TrimPrefix(s, "│  ")
+		case strings.HasPrefix(s, "   "):
+			depth++
+			s = strings.TrimPrefix(s, "   ")
 		case strings.HasPrefix(s, "|--"):
 			return depth, strings.TrimSpace(strings.TrimPrefix(s, "|--"))
 		case strings.HasPrefix(s, "|-"):

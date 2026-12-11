@@ -96,9 +96,18 @@ func ImportProposal(raw []byte, snap storage.Snapshot, libraryRoot string) (Impo
 			targetRel = ""
 		}
 		destructive := false
+		inPlaceRename := false
 		opType := ent.Action
 		switch ent.Action {
-		case "move", "rename", "move_rename":
+		case "move", "move_rename":
+		case "rename":
+			if targetRel == "" {
+				inPlaceRename = true
+				relDir := strings.TrimPrefix(path.Clean(strings.ReplaceAll(path.Dir(it.RelPath), "\\", "/")), "/")
+				if relDir != "." {
+					targetRel = relDir
+				}
+			}
 		case "trash":
 			destructive = true
 			stats.TrashCount++
@@ -116,7 +125,7 @@ func ImportProposal(raw []byte, snap storage.Snapshot, libraryRoot string) (Impo
 			continue
 		}
 
-		if targetRel != "" && !mkdirSeen[targetRel] {
+		if !inPlaceRename && targetRel != "" && !mkdirSeen[targetRel] {
 			mkdirSeen[targetRel] = true
 			seq++
 			ops = append(ops, storage.PlanOperation{
@@ -140,7 +149,7 @@ func ImportProposal(raw []byte, snap storage.Snapshot, libraryRoot string) (Impo
 			OpType:       opType,
 			UnitID:       it.ItemID,
 			SrcRef:       it.BackendRef,
-			DstParentRef: targetRef(snap.Backend, libraryRoot, targetRel),
+			DstParentRef: resolveProposalDstParent(snap.Backend, libraryRoot, targetRel, it, inPlaceRename),
 			DstName:      dstName,
 			Precondition: storage.JournalPre{Exists: true, Size: it.Size, SHA1: it.SHA1, Mtime: it.Mtime},
 			Inverse:      storage.JournalRef{Ref: it.BackendRef.RefString(), Parent: it.BackendRef.ParentCID, Name: it.Name},
@@ -213,6 +222,26 @@ func DecodeLegacyLOOM1(blob string) ([]byte, error) {
 		}
 	}
 	return unxored, nil
+}
+
+func resolveProposalDstParent(backend, libraryRoot, rel string, it storage.SnapshotItem, inPlaceRename bool) storage.BackendRef {
+	if inPlaceRename {
+		switch backend {
+		case "p115":
+			if it.BackendRef.ParentCID != "" {
+				return storage.BackendRef{FID: it.BackendRef.ParentCID}
+			}
+		case "local":
+			if filepath.IsAbs(it.BackendRef.Path) {
+				return storage.BackendRef{Path: filepath.Dir(it.BackendRef.Path)}
+			}
+		case "cd2":
+			if strings.HasPrefix(it.BackendRef.Path, "/") {
+				return storage.BackendRef{Path: path.Dir(it.BackendRef.Path)}
+			}
+		}
+	}
+	return targetRef(backend, libraryRoot, rel)
 }
 
 func targetRef(backend, libraryRoot, rel string) storage.BackendRef {
