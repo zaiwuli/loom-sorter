@@ -122,10 +122,21 @@ func (s *Server) activeLockedRefs(ctx context.Context, backend string) map[strin
 	if backend == "p115" {
 		return cids
 	}
-	if backend == "cd2" && len(cids) > 0 {
+	if backend == "cd2" {
+		var br loombridge.State
+		if s.bridge != nil {
+			br = s.bridge.State()
+		}
+		effMeta := s.effectiveLoomMeta(br, s.loadLoomLinkConfig())
+		cd2St := s.loadCD2Settings()
 		cidCache := s.loadCIDPathCache()
 		for cid := range cids {
-			if p, ok := cidCache[cid]; ok && p != "" {
+			if p, _ := resolveCIDToCD2Path(cid, effMeta, cd2St, cidCache); p != "" {
+				locked[p] = true
+			}
+		}
+		for _, t := range br.ActiveTasks {
+			if p, _ := s.resolveLoomTaskCD2Static(t, effMeta, cd2St, cidCache); p != "" {
 				locked[p] = true
 			}
 		}
@@ -938,13 +949,6 @@ func (s *Server) handleWorkbenchExecute(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", err.Error())
 		return
 	}
-	if body.LoomTaskID > 0 {
-		_ = s.saveLoomTaskState(fmt.Sprintf("%d", body.LoomTaskID), loomTaskSortState{
-			SortStatus: "sorted",
-			LastPlanID: plan.ID,
-		})
-		s.notifyLoomTaskSorted(body.LoomTaskID, plan.ID)
-	}
 	s.logEvent("info", "workbench", fmt.Sprintf("工作台原地审批并启动计划 %s (%d 项操作)", plan.ID, len(plan.Operations)))
 
 	// Invalidate cached preview snapshot since directory contents are about to change
@@ -958,12 +962,18 @@ func (s *Server) handleWorkbenchExecute(w http.ResponseWriter, r *http.Request) 
 			writeErr(w, http.StatusConflict, "EXECUTE_FAILED", err.Error())
 			return
 		}
+		if body.LoomTaskID > 0 && run.Status == "completed" && run.Counters.Failed == 0 {
+			s.markLoomTaskSorted(body.LoomTaskID, plan.ID)
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"plan": plan, "run": run})
 		return
 	}
 
 	go func() {
-		_, _ = s.exec.Execute(context.Background(), plan, be)
+		run, err := s.exec.Execute(context.Background(), plan, be)
+		if body.LoomTaskID > 0 && err == nil && run.Status == "completed" && run.Counters.Failed == 0 {
+			s.markLoomTaskSorted(body.LoomTaskID, plan.ID)
+		}
 	}()
 	writeJSON(w, http.StatusAccepted, map[string]any{"accepted": true, "plan": plan})
 }
@@ -977,16 +987,7 @@ func (s *Server) buildLivePlan(ctx context.Context, snap storage.Snapshot, libra
 	if libRoot == "" {
 		libRoot, _ = s.effectiveLibraryRoot(snap.Backend)
 	}
-	pinned := map[string]bool{}
-	colls := map[string]bool{}
-	for _, ov := range overrides {
-		if ov.Field == "pin" && (ov.Value == "true" || ov.Value == "1") {
-			pinned[ov.StableKey] = true
-		}
-		if ov.Field == "collection" && (ov.Value == "true" || ov.Value == "1") {
-			colls[ov.StableKey] = true
-		}
-	}
+	pinned, colls := extractOverrideFlags(overrides)
 	libIdx, _ := s.store.FindLibraryDuplicates(snap.Backend, libRoot)
 	analysis := analyzer.Analyze(snap, rs, analyzer.AnalyzeOptions{
 		LibraryIndex:   libIdx,
