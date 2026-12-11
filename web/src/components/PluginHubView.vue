@@ -645,33 +645,16 @@ onMounted(loadAll)
       <div class="loom-card rounded-2xl p-5 space-y-4">
         <div class="space-y-2">
           <div class="text-sm font-semibold text-ink">115 登录来源</div>
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            <label class="flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer transition" :class="settings.app.p115_auth_source === 'loom' ? 'border-accent bg-accent/5' : 'border-subtle'">
-              <input v-model="settings.app.p115_auth_source" type="radio" value="loom" class="mt-0.5 accent-[rgb(var(--accent))]" />
-              <div class="text-xs">
-                <div class="font-semibold text-ink">使用云锦的 115 登录（推荐）</div>
-                <div class="text-ink-muted mt-0.5">同机共享数据目录时自动复用云锦的 115 Cookie</div>
-              </div>
-            </label>
-            <label class="flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer transition" :class="settings.app.p115_auth_source === 'manual' ? 'border-accent bg-accent/5' : 'border-subtle'">
-              <input v-model="settings.app.p115_auth_source" type="radio" value="manual" class="mt-0.5 accent-[rgb(var(--accent))]" />
-              <div class="text-xs">
-                <div class="font-semibold text-ink">单独填写 Cookie</div>
-                <div class="text-ink-muted mt-0.5">独立保存 115 Cookie，不依赖云锦</div>
-              </div>
-            </label>
+          <div class="p-3 rounded-xl border border-subtle bg-subtle/40 text-xs space-y-1">
+            <div class="font-semibold text-ink">经云锦联动使用 115（统一登录与风控）</div>
+            <div class="text-ink-muted">整理工具不再单独保存 115 Cookie，所有 115 操作都通过与云锦的联动通道执行，配额与冷却状态以云锦为准。若尚未配对，请到「云锦联动」页完成一键配对；同机共享数据目录的用户也需配对后才能使用 115 后端。</div>
           </div>
-        </div>
-
-        <div v-if="settings.app.p115_auth_source === 'manual'" class="space-y-1.5">
-          <label class="block text-xs font-semibold text-ink-secondary">115 Cookie（加密存储，只写不读）</label>
-          <textarea v-model="settings.app.p115_cookie" rows="3" :placeholder="settings.app.has_p115_cookie ? '已加密保存（留空保持不变，粘贴新值则替换）' : '粘贴 UID=...; CID=...; SEID=...'" class="w-full p-3 rounded-xl font-mono text-xs border border-subtle bg-subtle/60 focus:bg-surface focus:outline-none focus:border-accent" />
         </div>
 
         <div class="space-y-2 pt-2 border-t border-subtle">
           <div class="text-sm font-semibold text-ink">115 访问方式</div>
           <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-            <label v-for="opt in [{ v: 'auto', l: '自动（推荐）', d: 'CD2 在线优先用 CD2，否则直连' }, { v: 'cd2', l: '仅 CD2', d: '全部经 CloudDrive2 访问' }, { v: 'p115', l: '仅 115 直连', d: '直接使用 115 接口' }]" :key="opt.v" class="flex items-start gap-2 p-3 rounded-xl border cursor-pointer transition" :class="settings.app.p115_access_mode === opt.v ? 'border-accent bg-accent/5' : 'border-subtle'">
+            <label v-for="opt in [{ v: 'auto', l: '自动（推荐）', d: 'CD2 在线优先用 CD2，否则经云锦用 115' }, { v: 'cd2', l: '仅 CD2', d: '全部经 CloudDrive2 访问' }, { v: 'p115', l: '仅 115', d: '经云锦联动使用 115 接口' }]" :key="opt.v" class="flex items-start gap-2 p-3 rounded-xl border cursor-pointer transition" :class="settings.app.p115_access_mode === opt.v ? 'border-accent bg-accent/5' : 'border-subtle'">
               <input v-model="settings.app.p115_access_mode" type="radio" :value="opt.v" class="mt-0.5 accent-[rgb(var(--accent))]" />
               <div class="text-xs">
                 <div class="font-semibold text-ink">{{ opt.l }}</div>

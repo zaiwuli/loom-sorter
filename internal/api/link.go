@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zaiwuli/loom-sorter/internal/handoff"
 	"github.com/zaiwuli/loom-sorter/internal/id"
 	"github.com/zaiwuli/loom-sorter/internal/loombridge"
 	"github.com/zaiwuli/loom-sorter/internal/storage"
@@ -93,6 +94,26 @@ func (s *Server) verifyIncomingLinkSecret(r *http.Request) bool {
 		return false
 	}
 	got := strings.TrimSpace(r.Header.Get("X-Link-Secret"))
+	if got == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(got), []byte(expected)) == 1
+}
+
+// verifyHandshakeSecret gates the pairing handshake only. When no secret has
+// been configured yet on this side, the first handshake is accepted and its
+// secret adopted (handled by the caller), which makes one-click pairing work
+// from either direction; once a secret exists it must match. All other link
+// endpoints stay fail-closed via verifyIncomingLinkSecret.
+func (s *Server) verifyHandshakeSecret(r *http.Request) bool {
+	cfg := s.loadLoomLinkConfig()
+	expected := s.linkSecret(cfg)
+	got := strings.TrimSpace(r.Header.Get("X-Link-Secret"))
+	if expected == "" {
+		// Adopt-on-first-pair requires a presented secret to adopt; a bare
+		// handshake with no secret anywhere stays rejected.
+		return got != ""
+	}
 	if got == "" {
 		return false
 	}
@@ -250,6 +271,7 @@ func (s *Server) handleSaveLink(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", err.Error())
 		return
 	}
+	s.reloadBackends()
 	s.handleGetLink(w, r)
 }
 
@@ -378,6 +400,7 @@ func (s *Server) handlePairWithLoom(w http.ResponseWriter, r *http.Request) {
 	cur.OfflineName = hs.OfflineName
 	cur.LastPairedAt = id.NowUTC()
 	_ = s.saveLoomLinkConfig(cur)
+	s.reloadBackends()
 
 	// Immediately sync Loom tasks over HTTP
 	pulled := s.pullTasksFromLoomHTTP(r.Context(), cur)
@@ -396,7 +419,7 @@ func (s *Server) handlePairWithLoom(w http.ResponseWriter, r *http.Request) {
 
 // handleLinkHandshake accepts pairing initiated by Loom -> Sorter and saves Loom's coordinates automatically.
 func (s *Server) handleLinkHandshake(w http.ResponseWriter, r *http.Request) {
-	if !s.verifyIncomingLinkSecret(r) {
+	if !s.verifyHandshakeSecret(r) {
 		writeErr(w, http.StatusUnauthorized, "INVALID_LINK_SECRET", "配对码不匹配")
 		return
 	}
@@ -411,6 +434,10 @@ func (s *Server) handleLinkHandshake(w http.ResponseWriter, r *http.Request) {
 		OfflineName       string `json:"offline_name"`
 	}
 	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&body)
+	adoptSecret := strings.TrimSpace(body.Secret)
+	if adoptSecret == "" {
+		adoptSecret = strings.TrimSpace(r.Header.Get("X-Link-Secret"))
+	}
 
 	cur := s.loadLoomLinkConfig()
 	if u, err := normalizeHTTPURL(body.LoomURL); err == nil && u != "" {
@@ -419,8 +446,8 @@ func (s *Server) handleLinkHandshake(w http.ResponseWriter, r *http.Request) {
 		if cur.SelfURL == "" {
 			cur.SelfURL = inferRequestOrigin(r)
 		}
-		if strings.TrimSpace(body.Secret) != "" && cur.SecretSealed == "" {
-			if sealed, err := s.store.Seal(strings.TrimSpace(body.Secret)); err == nil {
+		if adoptSecret != "" && cur.SecretSealed == "" {
+			if sealed, err := s.store.Seal(adoptSecret); err == nil {
 				cur.SecretSealed = sealed
 			}
 		}
@@ -444,6 +471,7 @@ func (s *Server) handleLinkHandshake(w http.ResponseWriter, r *http.Request) {
 		}
 		cur.LastPairedAt = id.NowUTC()
 		_ = s.saveLoomLinkConfig(cur)
+		s.reloadBackends()
 		go func(cfg LoomLinkConfig) {
 			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 			defer cancel()
@@ -473,15 +501,18 @@ func (s *Server) handleLinkNotify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Event             string `json:"event"` // task_done
-		TaskID            int64  `json:"task_id"`
-		Kind              string `json:"kind"`
-		Title             string `json:"title"`
-		Status            string `json:"status"`
-		Stage             string `json:"stage"`
-		Detail            string `json:"detail"`
-		TargetCID         string `json:"target_cid"`
-		OutputName        string `json:"output_name"`
+		Event        string `json:"event"` // task_done
+		TaskID       int64  `json:"task_id"`
+		Kind         string `json:"kind"`
+		Title        string `json:"title"`
+		Status       string `json:"status"`
+		Stage        string `json:"stage"`
+		Detail       string `json:"detail"`
+		TargetCID    string `json:"target_cid"`
+		OutputName   string `json:"output_name"`
+		ManifestID   string `json:"manifest_id,omitempty"`
+		Backend      string `json:"backend,omitempty"` // p115 (default) | local
+		OutputRef    string `json:"output_ref,omitempty"`
 		CloudRootName     string `json:"cloud_root_name"`
 		ExtractOutputName string `json:"extract_output_name"`
 		OfflineName       string `json:"offline_name"`
@@ -524,8 +555,11 @@ func (s *Server) handleLinkNotify(w http.ResponseWriter, r *http.Request) {
 		body.Kind = "extract"
 	}
 
-	// Idempotent dedup by task_id + updated_at to prevent duplicate auto-sort triggers.
+	// Idempotent dedup by task_id + manifest_id (preferred) or task_id + updated_at.
 	dedupKey := fmt.Sprintf("%d:%d", body.TaskID, body.UpdatedAt)
+	if strings.TrimSpace(body.ManifestID) != "" {
+		dedupKey = fmt.Sprintf("%d:%s", body.TaskID, strings.TrimSpace(body.ManifestID))
+	}
 	var seenMap map[string]int64
 	_, _ = s.store.GetJSON("link_notify_dedup", &seenMap)
 	if seenMap == nil {
@@ -535,10 +569,19 @@ func (s *Server) handleLinkNotify(w http.ResponseWriter, r *http.Request) {
 	if !isDup {
 		seenMap[dedupKey] = nowUnix
 		if len(seenMap) > 500 {
+			// Prune oldest entries down to 500 (previous age-based prune could
+			// leave the map growing unbounded when entries were younger than 7d).
+			type kv struct {
+				k  string
+				ts int64
+			}
+			entries := make([]kv, 0, len(seenMap))
 			for k, ts := range seenMap {
-				if nowUnix-ts > 7*86400 {
-					delete(seenMap, k)
-				}
+				entries = append(entries, kv{k, ts})
+			}
+			sort.Slice(entries, func(i, j int) bool { return entries[i].ts > entries[j].ts })
+			for _, e := range entries[500:] {
+				delete(seenMap, e.k)
 			}
 		}
 		_ = s.store.SetJSON("link_notify_dedup", seenMap)
@@ -557,21 +600,35 @@ func (s *Server) handleLinkNotify(w http.ResponseWriter, r *http.Request) {
 	_ = s.saveLoomLinkConfig(cfg)
 
 	task := loombridge.LoomTask{
-		ID:              body.TaskID,
-		Kind:            body.Kind,
-		Title:           body.Title,
-		Status:          body.Status,
-		Stage:           body.Stage,
-		Detail:          body.Detail,
-		TargetCID:       strings.TrimSpace(body.TargetCID),
-		CreatedAt:       body.CreatedAt,
-		UpdatedAt:       body.UpdatedAt,
-		ResolvedBackend: "p115",
-		ResolvedRef:     strings.TrimSpace(body.TargetCID),
-		ResolvedLabel:   strings.TrimSpace(body.OutputName),
+		ID:         body.TaskID,
+		Kind:       body.Kind,
+		Title:      body.Title,
+		Status:     body.Status,
+		Stage:      body.Stage,
+		Detail:     body.Detail,
+		TargetCID:  strings.TrimSpace(body.TargetCID),
+		CreatedAt:  body.CreatedAt,
+		UpdatedAt:  body.UpdatedAt,
 	}
-	if task.ResolvedLabel == "" && task.TargetCID != "" {
-		task.ResolvedLabel = "115 云端目录"
+	if body.Backend == "local" || strings.HasPrefix(body.OutputRef, "media:/") || strings.HasPrefix(body.OutputRef, "work:/") {
+		task.ResolvedBackend = "local"
+		task.ResolvedRef = strings.TrimSpace(body.OutputRef)
+		// Expand the root alias to an absolute path when possible so inbox
+		// "organize" actions work in HTTP-only mode (no shared loom.db).
+		if resolved, err := handoff.ResolveLocalRef(task.ResolvedRef, s.cfg.MediaRoot, s.cfg.WorkDir); err == nil {
+			task.ResolvedRef = resolved
+		}
+		task.ResolvedLabel = strings.TrimSpace(body.OutputName)
+		if task.ResolvedLabel == "" {
+			task.ResolvedLabel = task.ResolvedRef
+		}
+	} else {
+		task.ResolvedBackend = "p115"
+		task.ResolvedRef = strings.TrimSpace(body.TargetCID)
+		task.ResolvedLabel = strings.TrimSpace(body.OutputName)
+		if task.ResolvedLabel == "" && task.TargetCID != "" {
+			task.ResolvedLabel = "115 云端目录"
+		}
 	}
 	s.upsertLinkedLoomTasks(task)
 	if s.bridge != nil {
@@ -586,9 +643,16 @@ func (s *Server) handleLinkNotify(w http.ResponseWriter, r *http.Request) {
 		"mode":    cfg.OnNotifyMode,
 	})
 
-	// Respect user's anti-risk policy: queue_only does ZERO cloud scanning!
-	if !isDup && (cfg.OnNotifyMode == "auto_preview" || cfg.OnNotifyMode == "auto_safe") {
-		go s.handleAutoSortForLinkedTask(task, cfg.OnNotifyMode)
+	// Single processing path: when the notification carries a handoff manifest,
+	// trigger the unified reconcile (which applies the OnNotifyMode policy).
+	// Notifications without a manifest (e.g. plain offline downloads) only
+	// queue the task into the inbox — never scan a whole download root.
+	if !isDup && strings.TrimSpace(body.ManifestID) != "" {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+			defer cancel()
+			_, _ = s.reconcileHandoffOnce(ctx, false)
+		}()
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -597,68 +661,40 @@ func (s *Server) handleLinkNotify(w http.ResponseWriter, r *http.Request) {
 		"deduped":        isDup,
 		"on_notify_mode": cfg.OnNotifyMode,
 		"task_id":        task.ID,
+		"manifest_id":    strings.TrimSpace(body.ManifestID),
 	})
 }
 
-func (s *Server) handleAutoSortForLinkedTask(task loombridge.LoomTask, mode string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-
-	// Pick CD2 first if connected, else p115
-	s.mu.RLock()
-	cd2BE := s.cd2BE
-	p115BE := s.p115BE
-	s.mu.RUnlock()
-
-	targetBackend := ""
-	targetRef := ""
-	if cd2BE != nil {
-		cd2St := s.loadCD2Settings()
-		var br loombridge.State
-		if s.bridge != nil {
-			br = s.bridge.State()
-		}
-		br = s.effectiveLoomMeta(br, s.loadLoomLinkConfig())
-		if p, exact := s.resolveLoomTaskCD2Static(task, br, cd2St, s.loadCIDPathCache()); exact && p != "" {
-			targetBackend = "cd2"
-			targetRef = p
-		}
-	}
-	if targetRef == "" && p115BE != nil && task.TargetCID != "" && task.TargetCID != "0" {
-		targetBackend = "p115"
-		targetRef = task.TargetCID
-	}
-	if targetBackend == "" || targetRef == "" {
-		return
-	}
-
-	snap, _, _, err := s.getOrScanPreviewSnapshot(ctx, targetBackend, targetRef, true, 80, 1500)
-	if err != nil {
-		s.logEvent("warn", "link", fmt.Sprintf("自动预扫描任务 %s 失败: %v", task.Title, err))
-		return
-	}
-	built, autoSafe, _, err := s.buildLivePlan(ctx, snap, "", nil)
-	if err != nil || len(built.Plan.Operations) == 0 {
-		return
-	}
-	_ = s.store.SaveSnapshot(snap)
-	plan := built.Plan
-	linkCfg := s.loadLoomLinkConfig()
-	if mode == "auto_safe" && autoSafe && linkCfg.AllowAutoExecute {
-		plan.Status = "approved"
-		plan.ApprovedBy = "loom_link_auto_safe"
-		plan.ApprovedAt = id.NowUTC()
-		_ = s.store.SavePlan(plan)
-		if be, err := s.backendFor(plan.Backend); err == nil {
-			if _, err := s.exec.Execute(ctx, plan, be); err == nil {
-				_ = s.saveLoomTaskState(fmt.Sprintf("%d", task.ID), loomTaskSortState{SortStatus: "sorted", LastPlanID: plan.ID})
-				s.notifyLoomTaskSorted(task.ID, plan.ID)
+// IsLoomCircuitOpen implements executor.LoomCircuitChecker. Under the
+// Loom-hosted model the bridge circuit (shared-DB deployments) is still
+// authoritative when available; otherwise the hosted status endpoint is
+// consulted. Loom unreachable / 115 not connected counts as OPEN so a run
+// pauses at the wave boundary instead of producing a batch of failures
+// (the run can be resumed once Loom is back).
+func (s *Server) IsLoomCircuitOpen(ctx context.Context) (bool, string) {
+	if s.bridge != nil {
+		if br, _ := s.bridge.SyncIfChanged(ctx); br.Available {
+			if br.CircuitOpen {
+				return true, br.CircuitReopenAt
 			}
+			return false, ""
 		}
-		return
 	}
-	_ = s.store.SavePlan(plan)
-	s.logEvent("info", "link", fmt.Sprintf("已为云锦任务「%s」自动生成待确认草稿 (%d 项)", task.Title, len(plan.Operations)))
+	st := s.loomP115Status(ctx)
+	if st == nil {
+		return true, "loom_unreachable"
+	}
+	if !st.Connected {
+		return true, "loom_p115_not_connected"
+	}
+	if st.CircuitOpen {
+		reopen := ""
+		if st.ReopenAt != nil {
+			reopen = *st.ReopenAt
+		}
+		return true, reopen
+	}
+	return false, ""
 }
 
 // pullTasksFromLoomHTTP fetches recent tasks directly from Loom's /api/v1/link/tasks endpoint.

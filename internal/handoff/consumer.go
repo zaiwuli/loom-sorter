@@ -21,19 +21,26 @@ const ExpectedSchemaMajor = "loom.handoff/v1"
 
 // Manifest mirrors Loom's loom.handoff/v1 contract (§4.4.3).
 type Manifest struct {
-	Schema         string          `json:"schema"`
-	ManifestID     string          `json:"manifest_id"`
-	Supersedes     *string         `json:"supersedes"`
-	CreatedAt      string          `json:"created_at"`
-	LoomVersion    string          `json:"loom_version"`
-	TaskID         string          `json:"task_id"`
-	Trigger        string          `json:"trigger"`
-	Backend        string          `json:"backend"` // local | p115
-	Source         ManifestSource  `json:"source"`
-	Output         ManifestOutput  `json:"output"`
-	Summary        ManifestSummary `json:"summary"`
-	OriginalAction string          `json:"original_action"`
-	Status         string          `json:"status"`
+	Schema         string               `json:"schema"`
+	ManifestID     string               `json:"manifest_id"`
+	Supersedes     *string              `json:"supersedes"`
+	CreatedAt      string               `json:"created_at"`
+	LoomVersion    string               `json:"loom_version"`
+	TaskID         string               `json:"task_id"`
+	Trigger        string               `json:"trigger"`
+	Backend        string               `json:"backend"` // local | p115
+	Source         ManifestSource       `json:"source"`
+	Output         ManifestOutput       `json:"output"`
+	Summary        ManifestSummary      `json:"summary"`
+	Renamed        []ManifestRenamed    `json:"renamed"`
+	OriginalAction string               `json:"original_action"`
+	Status         string               `json:"status"`
+}
+
+// ManifestRenamed mirrors one encoding-rename entry emitted by Loom local extracts.
+type ManifestRenamed struct {
+	FromHash string `json:"from_hash"`
+	To       string `json:"to"`
 }
 
 type ManifestSource struct {
@@ -124,16 +131,19 @@ func ValidateManifest(m Manifest) error {
 // ResolveLocalRef expands Loom's root-aliased ref (e.g. "media:/解压输出/a") into an actual local path without leaking host paths.
 func ResolveLocalRef(ref, mediaRoot, workDir string) (string, error) {
 	ref = strings.TrimSpace(ref)
-	if strings.HasPrefix(ref, "media:/") || ref == "media:" {
-		rel := strings.TrimPrefix(ref, "media:")
+	joinUnder := func(root string) (string, error) {
+		rel := ref[strings.Index(ref, ":")+1:]
 		rel = strings.TrimPrefix(rel, "/")
 		if strings.Contains(rel, "..") {
 			return "", errors.New("INVALID_HANDOFF_REF")
 		}
-		return filepath.Join(mediaRoot, filepath.FromSlash(rel)), nil
+		return filepath.Join(root, filepath.FromSlash(rel)), nil
 	}
-	if strings.HasPrefix(ref, "work:/") {
-		return "", errors.New("FORBIDDEN_WORK_DIR_REF")
+	if strings.HasPrefix(ref, "media:/") || ref == "media:" {
+		return joinUnder(mediaRoot)
+	}
+	if strings.HasPrefix(ref, "work:/") || ref == "work:" {
+		return joinUnder(workDir)
 	}
 	return "", fmt.Errorf("UNSUPPORTED_LOCAL_REF: %s", ref)
 }
@@ -171,10 +181,20 @@ func VerifyLocalSummary(localPath string, sum ManifestSummary) (bool, string) {
 	return true, ""
 }
 
-// PollPendingManifests discovers unconsumed manifests from either local HandoffDir or Loom HTTP Handoff API.
+const handoffCursorKey = "handoff_cursor"
+
+// PollPendingManifests discovers unconsumed manifests from either local HandoffDir
+// or Loom HTTP Handoff API. A persisted cursor (highest manifest_id whose whole
+// prefix is terminal: accepted/ignored) lets polls resume instead of re-reading
+// everything; retryable rows (error/stale/queued) are re-offered from the local
+// DB via their stored ManifestJS regardless of cursor position, so transient
+// failures are retried on a later poll instead of being lost forever.
 func (c *Consumer) PollPendingManifests(ctx context.Context) ([]Manifest, error) {
 	cfg := c.GetConfig()
 	var discovered []Manifest
+
+	cursor := ""
+	_, _ = c.Store.GetJSON(handoffCursorKey, &cursor)
 
 	// 1. Local shared HandoffDir (same-host deployment)
 	if strings.TrimSpace(cfg.HandoffDir) != "" {
@@ -183,6 +203,10 @@ func (c *Consumer) PollPendingManifests(ctx context.Context) ([]Manifest, error)
 			names := make([]string, 0, len(entries))
 			for _, e := range entries {
 				if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
+					id := strings.TrimSuffix(e.Name(), ".json")
+					if cursor != "" && id <= cursor {
+						continue
+					}
 					names = append(names, e.Name())
 				}
 			}
@@ -203,13 +227,48 @@ func (c *Consumer) PollPendingManifests(ctx context.Context) ([]Manifest, error)
 
 	// 2. Remote Loom Handoff API (cross-host or supplemental reconciliation)
 	if strings.TrimSpace(cfg.LoomURL) != "" {
-		apiItems, err := c.fetchManifestsAPI(ctx, cfg)
+		apiItems, err := c.fetchManifestsAPI(ctx, cfg, cursor)
 		if err == nil {
 			discovered = append(discovered, apiItems...)
 		}
 	}
 
-	// Deduplicate by manifest_id and skip already consumed (H-02 idempotent cursor)
+	// 3. Retryable DB rows (error/stale/queued) re-offered from stored ManifestJS.
+	if recs, err := c.Store.ListHandoffRetryable(100); err == nil {
+		for _, rec := range recs {
+			var m Manifest
+			if err := json.Unmarshal([]byte(rec.ManifestJS), &m); err == nil && m.ManifestID != "" {
+				discovered = append(discovered, m)
+			}
+		}
+	}
+
+	// Advance cursor over the longest terminal prefix among newly discovered ids.
+	idsSet := map[string]bool{}
+	var ids []string
+	for _, m := range discovered {
+		if m.ManifestID != "" && !idsSet[m.ManifestID] {
+			idsSet[m.ManifestID] = true
+			ids = append(ids, m.ManifestID)
+		}
+	}
+	sort.Strings(ids)
+	newCursor := cursor
+	for _, id := range ids {
+		if id <= newCursor {
+			continue
+		}
+		st, exists := c.Store.HandoffConsumedStatus(id)
+		if exists && storage.IsTerminalHandoffStatus(st) {
+			newCursor = id
+			continue
+		}
+		break
+	}
+	if newCursor != cursor {
+		_ = c.Store.SetJSON(handoffCursorKey, newCursor)
+	}
+
 	seen := map[string]bool{}
 	var pending []Manifest
 	for _, m := range discovered {
@@ -217,10 +276,10 @@ func (c *Consumer) PollPendingManifests(ctx context.Context) ([]Manifest, error)
 			continue
 		}
 		seen[m.ManifestID] = true
-		consumed, _ := c.Store.IsHandoffConsumed(m.ManifestID)
-		if !consumed {
-			pending = append(pending, m)
+		if st, exists := c.Store.HandoffConsumedStatus(m.ManifestID); exists && storage.IsTerminalHandoffStatus(st) {
+			continue
 		}
+		pending = append(pending, m)
 	}
 	sort.Slice(pending, func(i, j int) bool { return pending[i].ManifestID < pending[j].ManifestID })
 	return pending, nil
@@ -241,10 +300,10 @@ func (c *Consumer) attachLoomAuth(req *http.Request, cfg Config) {
 	}
 }
 
-func (c *Consumer) fetchManifestsAPI(ctx context.Context, cfg Config) ([]Manifest, error) {
+func (c *Consumer) fetchManifestsAPI(ctx context.Context, cfg Config, after string) ([]Manifest, error) {
 	base := strings.TrimRight(cfg.LoomURL, "/") + "/api/v1/handoff/manifests?limit=100"
 	var all []Manifest
-	cursor := ""
+	cursor := after
 	seen := make(map[string]bool)
 	for page := 0; page < 50; page++ {
 		u := base
@@ -317,11 +376,61 @@ func (c *Consumer) FetchLoomStatus(ctx context.Context) (*LoomStatus, error) {
 	return &st, nil
 }
 
+// LoomP115Status mirrors Loom's GET /api/v1/link/p115/status flat shape.
+type LoomP115Status struct {
+	Connected   bool    `json:"connected"`
+	CircuitOpen bool    `json:"circuit_open"`
+	Circuit     string  `json:"circuit"`
+	CircuitCode string  `json:"circuit_code,omitempty"`
+	ReopenAt    *string `json:"reopen_at,omitempty"`
+	HourUsed    int     `json:"hour_used"`
+	HourLimit   int     `json:"hour_limit"`
+	DayUsed     int     `json:"day_used"`
+	DayLimit    int     `json:"day_limit"`
+}
+
+// FetchLoomP115Status queries Loom's hosted-p115 status endpoint using the
+// pairing secret from loom_link_config (falling back to the env token path in
+// attachLoomAuth). baseURL is the configured loom_url.
+func (c *Consumer) FetchLoomP115Status(ctx context.Context, baseURL, secret string) (*LoomP115Status, error) {
+	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if baseURL == "" {
+		return nil, errors.New("loom_url not configured")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/v1/link/p115/status", nil)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(secret) != "" {
+		req.Header.Set("X-Link-Secret", strings.TrimSpace(secret))
+	} else {
+		c.attachLoomAuth(req, c.GetConfig())
+	}
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("loom p115 status http %d", resp.StatusCode)
+	}
+	var st LoomP115Status
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&st); err != nil {
+		return nil, err
+	}
+	return &st, nil
+}
+
 // IsLoomCircuitOpen implements executor.LoomCircuitChecker (H-05).
+// Unknown status (Loom unreachable / not configured) is treated as NOT open:
+// the bridge path already syncs Loom's circuit into Sorter's own governor, and
+// failing closed on a transient HTTP error would pause runs indefinitely
+// awaiting manual resume. Callers wanting the strict bridge state should use
+// loombridge (see Server.IsLoomCircuitOpen).
 func (c *Consumer) IsLoomCircuitOpen(ctx context.Context) (bool, string) {
 	st, err := c.FetchLoomStatus(ctx)
 	if err != nil {
-		return true, "loom_status_unknown"
+		return false, ""
 	}
 	if st == nil {
 		return false, ""

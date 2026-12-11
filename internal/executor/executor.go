@@ -13,7 +13,6 @@ import (
 	"github.com/zaiwuli/loom-sorter/internal/adapter"
 	"github.com/zaiwuli/loom-sorter/internal/events"
 	"github.com/zaiwuli/loom-sorter/internal/id"
-	"github.com/zaiwuli/loom-sorter/internal/p115"
 	"github.com/zaiwuli/loom-sorter/internal/storage"
 )
 
@@ -415,7 +414,7 @@ func (e *Executor) Execute(ctx context.Context, plan storage.PlanRecord, be adap
 				run.CanaryResult.Failed++
 			}
 			// If fatal 115 risk error during rmdir_empty, break out cleanly without failing prior moves (S-SAF-12)
-			if effOp.OpType == "rmdir_empty" && p115.IsFatalRiskError(opErr) {
+			if effOp.OpType == "rmdir_empty" && adapter.IsFatalRiskError(opErr) {
 				run.PauseReason = "P115_RISK_STOPPED_EMPTY_CLEANUP"
 				break
 			}

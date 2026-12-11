@@ -258,13 +258,19 @@ type LibraryIndexEntry struct {
 // HandoffConsumed records a consumed Loom Handoff v1 manifest.
 type HandoffConsumed struct {
 	ManifestID string `json:"manifest_id"`
-	Status     string `json:"status"` // accepted | stale | ignored | error
+	Status     string `json:"status"` // accepted | queued | stale | ignored | error
 	Backend    string `json:"backend"`
 	OutputRef  string `json:"output_ref"`
 	PlanID     string `json:"plan_id,omitempty"`
 	Detail     string `json:"detail,omitempty"`
 	ManifestJS string `json:"manifest_js,omitempty"`
 	ConsumedAt string `json:"consumed_at"`
+	// LoomTaskID/Title/ErrorMessage are read-time projections parsed from
+	// ManifestJS (not DB columns) so the inbox UI can link a manifest back
+	// to its Loom task and show the archive name.
+	LoomTaskID   string `json:"loom_task_id,omitempty"`
+	Title        string `json:"title,omitempty"`
+	ErrorMessage string `json:"error_message,omitempty"`
 }
 
 // RulePatchRecord stores an incoming additive RulePatch proposal.

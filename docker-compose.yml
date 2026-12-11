@@ -8,6 +8,8 @@ services:
       - "5657:5657"
     environment:
       - TZ=Asia/Shanghai
+      - PUID=1000
+      - PGID=1000
       - SORTER_LISTEN=:5657
       - SORTER_DATA_DIR=/data
       - SORTER_MEDIA_ROOT=/media
@@ -16,9 +18,8 @@ services:
       # Optional: cross-host or circuit coordination with Loom v2
       # - SORTER_LOOM_URL=http://loom:5656
       # - SORTER_LOOM_TOKEN=
-      # Shared 115 budget split (Loom 400/2800 + Sorter 200/1200 <= 600/4000)
-      - SORTER_P115_HOURLY_LIMIT=200
-      - SORTER_P115_DAILY_LIMIT=1200
+      # 115 budget/circuit are owned by Loom (single governor). Sorter traffic
+      # is counted inside LOOM_P115_HOURLY_LIMIT / LOOM_P115_DAILY_LIMIT there.
       # Optional OCR sidecar: http://sorter-ocr:8080
       - SORTER_OCR_URL=
     volumes:

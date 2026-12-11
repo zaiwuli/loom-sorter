@@ -242,7 +242,7 @@ func (s *Server) saveLoomTaskState(taskID string, st loomTaskSortState) error {
 
 func (s *Server) handleListLoomTasks(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
-	p115Connected := s.p115Cli != nil
+	p115Connected := s.p115BE != nil
 	cd2Connected := s.cd2BE != nil
 	s.mu.RUnlock()
 	var br loombridge.State
@@ -492,7 +492,7 @@ func (s *Server) handleBrowse(w http.ResponseWriter, r *http.Request) {
 		p115BE := s.p115BE
 		s.mu.RUnlock()
 		if p115BE == nil {
-			writeErr(w, http.StatusBadRequest, "P115_NOT_CONNECTED", "115 网盘未连接（请共享 Loom /data 或在设置中配置 Cookie）")
+			writeErr(w, http.StatusBadRequest, "P115_NOT_CONNECTED", "115 网盘未连接（请先在设置中完成与云锦的联动配对）")
 			return
 		}
 		cid := strings.TrimPrefix(ref, "cid:")

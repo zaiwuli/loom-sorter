@@ -28,6 +28,21 @@ async function loadTasks() {
   }
 }
 
+const syncingHandoff = ref(false)
+async function syncHandoff() {
+  syncingHandoff.value = true
+  try {
+    const res = await api('/api/v1/handoff/poll', { method: 'POST' })
+    const n = res.count ?? (res.consumed ? res.consumed.length : 0)
+    emit('toast', n > 0 ? `已同步 ${n} 条解压交接清单` : '交接清单已是最新')
+    await loadTasks()
+  } catch (e) {
+    emit('toast', e.message, 'error')
+  } finally {
+    syncingHandoff.value = false
+  }
+}
+
 const mergedItems = computed(() => {
   const tasks = (data.value.items || []).map((t) => ({ ...t, _source: 'task', _handoff: null }))
   const byTaskId = new Map()
@@ -91,7 +106,7 @@ async function setSortStatus(t, nextStatus) {
   if (t._source !== 'task') return
   busyId.value = t.id
   try {
-    await api(`/api/v1/loom-tasks/${t.id}/state`, { method: 'PUT', body: { sort_status: nextStatus } })
+    await api(`/api/v1/loom-tasks/${t.id}/status`, { method: 'POST', body: { sort_status: nextStatus } })
     t.sort_status = nextStatus
     emit('toast', nextStatus === 'ignored' ? '已移至「不整理」' : '已恢复到「待整理」')
   } catch (e) {
@@ -175,6 +190,10 @@ onMounted(async () => {
             <PluginIcon icon="search" class="w-3.5 h-3.5 text-ink-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input v-model="query" placeholder="搜索任务名称..." class="w-full h-8 pl-8 pr-3 rounded-lg text-xs border border-subtle bg-subtle/60 focus:bg-surface focus:border-accent focus:outline-none" />
           </div>
+          <button type="button" title="同步云锦解压清单（立即拉取并生成待确认计划）" class="h-8 px-2.5 rounded-lg border border-subtle bg-surface hover:border-strong text-ink-secondary flex items-center justify-center gap-1 text-xs cursor-pointer disabled:opacity-50" :disabled="syncingHandoff" @click="syncHandoff">
+            <PluginIcon icon="inbox" class="w-3.5 h-3.5" :class="syncingHandoff ? 'animate-spin' : ''" />
+            <span class="hidden sm:inline">同步清单</span>
+          </button>
           <button type="button" title="刷新列表" class="w-8 h-8 rounded-lg border border-subtle bg-surface hover:border-strong text-ink-secondary flex items-center justify-center cursor-pointer" @click="loadTasks">
             <PluginIcon icon="refresh" class="w-3.5 h-3.5" :class="loading ? 'animate-spin' : ''" />
           </button>

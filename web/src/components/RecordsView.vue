@@ -108,7 +108,7 @@ async function openConfirmForPlan(planId) {
 async function buildRollback(runId, selective = false) {
   try {
     const seqs = selective ? selectedSeqs.value : []
-    const res = await api(`/api/v1/runs/${runId}/rollback-plan`, {
+    const res = await api(`/api/v1/runs/${runId}/rollback`, {
       method: 'POST',
       body: { selected_seqs: seqs }
     })
@@ -152,7 +152,7 @@ async function buildPurgeDraft(item) {
 
 async function clearLogs() {
   try {
-    await api('/api/v1/logs/clear', { method: 'POST' })
+    await api('/api/v1/logs', { method: 'DELETE' })
     logs.value = []
     emit('toast', '运行日志已清空')
   } catch (e) {

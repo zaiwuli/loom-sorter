@@ -2,9 +2,10 @@
 
 面向 NAS 本地目录与 115 网盘的独立媒体整理工具：**声明式规则驱动 · Dry-run 预览优先 · 全量 WAL 操作日志与可逆回滚**。
 
-Loom Sorter 与专注解压的 [Loom v2](https://github.com/zaiwuli/Loom) 完全解耦：
-- **独立运行**：无需 Loom 即可通过手动来源、定时来源或 115 导出文本树完成全流程整理。
-- **松耦合协作**：通过 `loom.handoff/v1` 清单文件或只读 Handoff API 消费 Loom 解压产物，并自动联动 Loom 的 115 熔断状态与活跃离线目录锁。
+Loom Sorter 与专注解压的 [Loom v2](https://github.com/zaiwuli/Loom) 松耦合协作：
+- **本地/CD2 独立运行**：本地目录与 CloudDrive2 来源无需 Loom 即可完成全流程整理。
+- **115 经云锦托管**：115 连接、请求配额与风控熔断统一归 Loom 所有，Sorter 通过联动通道（`/api/v1/link/p115/*`）执行列目录、建目录、移动、改名、删除，不再单独保存 115 Cookie；使用 115 后端前需先与云锦完成联动配对。
+- **产物交接**：通过 `loom.handoff/v1` 清单文件或只读 Handoff API 消费 Loom 解压产物，并自动联动 Loom 的 115 熔断状态与活跃离线目录锁。
 
 ## 核心能力
 

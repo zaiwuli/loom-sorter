@@ -299,14 +299,53 @@ func TestHandoffV1CompatibilityAndLegacyMigration(t *testing.T) {
 		t.Fatalf("expected stale manifest marked stale, got %+v", byID["01JTESTSTALE00000000000002"])
 	}
 
-	// Re-poll is idempotent (0 newly consumed)
+	// Re-poll: accepted manifests are terminal (not reprocessed), but the
+	// stale one is retryable and re-offered so a transient mismatch can heal.
 	poll2 := doReq(t, h, http.MethodPost, "/api/v1/handoff/poll", nil)
 	var pollResp2 struct {
-		Count int `json:"count"`
+		Count    int                    `json:"count"`
+		Consumed []storage.HandoffConsumed `json:"consumed"`
 	}
 	_ = json.Unmarshal(poll2.Body.Bytes(), &pollResp2)
-	if pollResp2.Count != 0 {
-		t.Fatalf("expected idempotent 0 on second poll, got %d", pollResp2.Count)
+	if pollResp2.Count != 1 || len(pollResp2.Consumed) != 1 || pollResp2.Consumed[0].ManifestID != "01JTESTSTALE00000000000002" {
+		t.Fatalf("expected only the stale manifest retried on second poll, got %+v", pollResp2.Consumed)
+	}
+
+	// Fix the stale manifest's summary; the retry must now accept it (proving
+	// stale no longer permanently loses the manifest).
+	fixedManifest := map[string]any{
+		"schema":      "loom.handoff/v1",
+		"manifest_id": "01JTESTSTALE00000000000002",
+		"backend":     "local",
+		"task_id":     "43",
+		"source":      map[string]any{"name": "pkgA.zip"},
+		"output":      map[string]any{"ref": "media:/解压输出/2026-12-09/pkgA"},
+		"summary":     map[string]any{"file_count": 1, "total_bytes": len(content)},
+		"status":      "ready",
+	}
+	bf, _ := json.Marshal(fixedManifest)
+	_ = os.WriteFile(filepath.Join(handoffDir, "01JTESTSTALE00000000000002.json"), bf, 0o644)
+	poll3 := doReq(t, h, http.MethodPost, "/api/v1/handoff/poll", nil)
+	var pollResp3 struct {
+		Consumed []storage.HandoffConsumed `json:"consumed"`
+	}
+	_ = json.Unmarshal(poll3.Body.Bytes(), &pollResp3)
+	if len(pollResp3.Consumed) != 1 || pollResp3.Consumed[0].Status != "accepted" {
+		t.Fatalf("expected retried stale manifest to be accepted after fix, got %+v", pollResp3.Consumed)
+	}
+	// Task linkage projection now flows to the inbox UI contract.
+	if pollResp3.Consumed[0].LoomTaskID != "43" || pollResp3.Consumed[0].Title != "pkgA.zip" {
+		t.Fatalf("expected loom_task_id/title projection, got %+v", pollResp3.Consumed[0])
+	}
+
+	// Fully terminal now: a fourth poll processes nothing.
+	poll4 := doReq(t, h, http.MethodPost, "/api/v1/handoff/poll", nil)
+	var pollResp4 struct {
+		Count int `json:"count"`
+	}
+	_ = json.Unmarshal(poll4.Body.Bytes(), &pollResp4)
+	if pollResp4.Count != 0 {
+		t.Fatalf("expected idempotent 0 after all manifests terminal, got %d", pollResp4.Count)
 	}
 
 	// Legacy migration import (H-09)

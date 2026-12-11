@@ -9,7 +9,7 @@ import (
 )
 
 func TestCloud115StatParentCacheAndInvalidation(t *testing.T) {
-	be := NewCloud115Backend(nil, nil)
+	be := NewCloud115Backend("", "")
 	be.DirCacheTTL = 30 * time.Second
 
 	// Seed parent directory cache without needing live 115 client
@@ -40,7 +40,7 @@ func TestCloud115StatParentCacheAndInvalidation(t *testing.T) {
 		t.Fatalf("expected cached miss, got ok=%v err=%v", ok, err)
 	}
 
-	// After invalidation, Stat attempts live ListDir -> fails with P115_NOT_CONNECTED (nil Client)
+	// After invalidation, Stat attempts live ListDir -> fails with P115_NOT_CONNECTED (no Loom URL)
 	be.InvalidateDirCache("parent1")
 	_, _, err = be.Stat(context.Background(), storage.BackendRef{FID: "f1", ParentCID: "parent1"})
 	if err == nil {

@@ -605,6 +605,58 @@ func (s *Store) IsHandoffConsumed(manifestID string) (bool, error) {
 	return n > 0, err
 }
 
+// HandoffConsumedStatus returns the recorded status for a manifest.
+func (s *Store) HandoffConsumedStatus(manifestID string) (string, bool) {
+	var st string
+	err := s.readDB.QueryRow(`SELECT status FROM handoff_consumed WHERE manifest_id = ?`, manifestID).Scan(&st)
+	if err != nil {
+		return "", false
+	}
+	return st, true
+}
+
+// IsTerminalHandoffStatus reports whether a manifest must never be reprocessed.
+// error/stale/queued are retryable (transient scan failure, summary mismatch that
+// may resolve, or queued under queue_only awaiting an auto_preview/auto_safe policy).
+func IsTerminalHandoffStatus(status string) bool {
+	return status == "accepted" || status == "ignored"
+}
+
+const handoffConsumedCols = `manifest_id, status, backend, output_ref, plan_id, detail, manifest_js, consumed_at`
+
+func scanHandoffConsumed(rows *sql.Rows) (HandoffConsumed, error) {
+	var rec HandoffConsumed
+	err := rows.Scan(&rec.ManifestID, &rec.Status, &rec.Backend, &rec.OutputRef, &rec.PlanID, &rec.Detail, &rec.ManifestJS, &rec.ConsumedAt)
+	if err != nil {
+		return rec, err
+	}
+	rec.enrichFromManifestJS()
+	return rec, nil
+}
+
+// ListHandoffRetryable returns manifests in retryable states (error/stale/queued)
+// oldest first, so a later poll (or a policy change) can reprocess them from the
+// stored ManifestJS without needing the source file/API to still carry them.
+func (s *Store) ListHandoffRetryable(limit int) ([]HandoffConsumed, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := s.readDB.Query(`SELECT `+handoffConsumedCols+` FROM handoff_consumed WHERE status IN ('error','stale','queued') ORDER BY manifest_id ASC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []HandoffConsumed{}
+	for rows.Next() {
+		rec, err := scanHandoffConsumed(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) SaveHandoffConsumed(rec HandoffConsumed) error {
 	if rec.ConsumedAt == "" {
 		rec.ConsumedAt = id.NowUTC()
@@ -619,22 +671,40 @@ func (s *Store) SaveHandoffConsumed(rec HandoffConsumed) error {
 	return err
 }
 
+// enrichFromManifestJS projects task linkage fields for API consumers.
+func (r *HandoffConsumed) enrichFromManifestJS() {
+	r.ErrorMessage = r.Detail
+	if strings.TrimSpace(r.ManifestJS) == "" {
+		return
+	}
+	var parsed struct {
+		TaskID string `json:"task_id"`
+		Source struct {
+			Name string `json:"name"`
+		} `json:"source"`
+	}
+	if err := json.Unmarshal([]byte(r.ManifestJS), &parsed); err == nil {
+		r.LoomTaskID = parsed.TaskID
+		r.Title = parsed.Source.Name
+	}
+}
+
 func (s *Store) ListHandoffConsumed(limit int) ([]HandoffConsumed, error) {
 	if limit <= 0 {
 		limit = 100
 	}
-	rows, err := s.readDB.Query(`SELECT manifest_id, status, backend, output_ref, plan_id, detail, manifest_js, consumed_at FROM handoff_consumed ORDER BY manifest_id DESC LIMIT ?`, limit)
+	rows, err := s.readDB.Query(`SELECT `+handoffConsumedCols+` FROM handoff_consumed ORDER BY manifest_id DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []HandoffConsumed
 	for rows.Next() {
-		var r HandoffConsumed
-		if err := rows.Scan(&r.ManifestID, &r.Status, &r.Backend, &r.OutputRef, &r.PlanID, &r.Detail, &r.ManifestJS, &r.ConsumedAt); err != nil {
+		rec, err := scanHandoffConsumed(rows)
+		if err != nil {
 			return nil, err
 		}
-		out = append(out, r)
+		out = append(out, rec)
 	}
 	return out, rows.Err()
 }

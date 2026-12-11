@@ -24,7 +24,6 @@ import (
 	"github.com/zaiwuli/loom-sorter/internal/id"
 	"github.com/zaiwuli/loom-sorter/internal/loombridge"
 	"github.com/zaiwuli/loom-sorter/internal/ocr"
-	"github.com/zaiwuli/loom-sorter/internal/p115"
 	"github.com/zaiwuli/loom-sorter/internal/rules"
 	"github.com/zaiwuli/loom-sorter/internal/scanner"
 	"github.com/zaiwuli/loom-sorter/internal/storage"
@@ -57,11 +56,12 @@ type Server struct {
 	localBE      *adapter.LocalBackend
 	cd2Cli       *cd2.Client
 	cd2BE        *adapter.CD2Backend
-	p115Gov      *p115.Governor
-	p115GW       *p115.Gateway
-	p115Cli      *p115.Client
 	p115BE       *adapter.Cloud115Backend
-	p115Source   string // manual | loom_bridge | none
+	p115Source   string // loom_link | none
+	riskMu       sync.Mutex
+	riskCache    *handoff.LoomP115Status
+	riskAt       time.Time
+	riskWasOpen  bool
 	ocrClient    *ocr.Client
 	previewMu    sync.RWMutex
 	previewSnaps map[string]cachedPreviewSnap
@@ -90,22 +90,8 @@ func NewServer(cfg config.Config, store *storage.Store, webFS fs.FS) (*Server, e
 		}
 	}
 
-	// Initialize 115 governor with Sorter's split budget (default 200/h, 1200/day per H-05)
-	s.p115Gov = p115.NewGovernorWithLimits(cfg.P115HourlyLimit, cfg.P115DailyLimit)
-	s.p115GW = p115.NewGateway(0)
-	s.p115Gov.SetOnCircuit(func(until time.Time, code string) {
-		_ = store.SetJSON("p115_circuit_state", map[string]any{"until": until.UTC().Format(time.RFC3339), "code": code})
-		bus.Publish("p115.circuit", map[string]any{"circuit": "open", "code": code, "reopen_at": until.UTC().Format(time.RFC3339)})
-	})
-	var circ struct {
-		Until string `json:"until"`
-		Code  string `json:"code"`
-	}
-	if ok, _ := store.GetJSON("p115_circuit_state", &circ); ok && circ.Until != "" {
-		if t, err := time.Parse(time.RFC3339, circ.Until); err == nil {
-			s.p115Gov.RestoreCircuit(t, circ.Code)
-		}
-	}
+	// 115 access is hosted by Loom (single governor/circuit owner); Sorter
+	// keeps no local governor or gateway anymore. See P115架构方案.md scheme B.
 
 	s.previewSnaps = make(map[string]cachedPreviewSnap)
 	s.bridge = loombridge.New(cfg.EffectiveLoomDataDir(), cfg.LoomSecretKey, func(_, cur loombridge.State) {
@@ -125,7 +111,7 @@ func NewServer(cfg config.Config, store *storage.Store, webFS fs.FS) (*Server, e
 	s.applyLoomBridgeState(initBridge)
 	s.reloadBackends()
 	s.handoff = handoff.NewConsumer(store, s.loadHandoffConfig)
-	s.exec = executor.New(store, bus, s.handoff)
+	s.exec = executor.New(store, bus, s)
 
 	// S-SAF-14: Crash recovery for any interrupted runs on startup
 	backends := map[string]adapter.Backend{"local": s.localBE}
@@ -298,6 +284,14 @@ func (s *Server) loadHandoffConfig() handoff.Config {
 	if hc.MediaRoot == "" {
 		hc.MediaRoot = s.cfg.MediaRoot
 	}
+	// A stored config saved with empty env-backed fields must not clobber the
+	// deployment defaults (GetJSON unmarshals over the preset struct).
+	if strings.TrimSpace(hc.HandoffDir) == "" {
+		hc.HandoffDir = s.cfg.HandoffDir
+	}
+	if strings.TrimSpace(hc.LoomURL) == "" {
+		hc.LoomURL = s.cfg.LoomURL
+	}
 	if hc.LoomTokenEnc == "" && s.cfg.LoomToken != "" {
 		if sealed, err := s.store.Seal(s.cfg.LoomToken); err == nil {
 			hc.LoomTokenEnc = sealed
@@ -331,9 +325,6 @@ func (s *Server) loomBridgeSyncLoop() {
 }
 
 func (s *Server) applyLoomBridgeState(br loombridge.State) {
-	if br.CircuitOpen && br.CircuitUntilUnix > time.Now().Unix() {
-		s.p115Gov.RestoreCircuit(time.Unix(br.CircuitUntilUnix, 0), "LOOM:"+br.CircuitCode)
-	}
 	s.reloadBackends()
 	if s.bus != nil {
 		s.bus.Publish("loom.bridge", map[string]any{
@@ -342,6 +333,78 @@ func (s *Server) applyLoomBridgeState(br loombridge.State) {
 			"circuit_open":      br.CircuitOpen,
 			"active_task_count": br.ActiveTaskCount,
 		})
+	}
+}
+
+// loomP115Status returns Loom's hosted-115 status with a 3s cache, or nil
+// when the link is not configured / Loom is unreachable (stale cache is
+// returned on fetch error for display purposes).
+func (s *Server) loomP115Status(ctx context.Context) *handoff.LoomP115Status {
+	linkCfg := s.loadLoomLinkConfig()
+	if !linkCfg.Enabled || strings.TrimSpace(linkCfg.LoomURL) == "" {
+		return nil
+	}
+	s.riskMu.Lock()
+	if s.riskCache != nil && time.Since(s.riskAt) < 3*time.Second {
+		st := s.riskCache
+		s.riskMu.Unlock()
+		return st
+	}
+	s.riskMu.Unlock()
+	if s.handoff == nil {
+		return nil
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	st, err := s.handoff.FetchLoomP115Status(fetchCtx, linkCfg.LoomURL, s.linkSecret(linkCfg))
+	if err != nil {
+		s.riskMu.Lock()
+		defer s.riskMu.Unlock()
+		return s.riskCache
+	}
+	s.riskMu.Lock()
+	wasOpen := s.riskWasOpen
+	s.riskCache = st
+	s.riskAt = time.Now()
+	s.riskWasOpen = st.CircuitOpen
+	s.riskMu.Unlock()
+	if st.CircuitOpen && !wasOpen && s.bus != nil {
+		reopen := ""
+		if st.ReopenAt != nil {
+			reopen = *st.ReopenAt
+		}
+		s.bus.Publish("p115.circuit", map[string]any{"circuit": "open", "code": st.CircuitCode, "reopen_at": reopen})
+	}
+	return st
+}
+
+func loomP115RiskMap(st *handoff.LoomP115Status) map[string]any {
+	if st == nil {
+		return map[string]any{
+			"circuit_open": false, "circuit": "closed", "circuit_code": "",
+			"hour_used": 0, "hour_limit": 0, "day_used": 0, "day_limit": 0,
+			"total_calls": 0, "total_errors": 0,
+		}
+	}
+	circuit := st.Circuit
+	if circuit == "" {
+		if st.CircuitOpen {
+			circuit = "open"
+		} else {
+			circuit = "closed"
+		}
+	}
+	return map[string]any{
+		"circuit_open": st.CircuitOpen,
+		"circuit":      circuit,
+		"circuit_code": st.CircuitCode,
+		"reopen_at":    st.ReopenAt,
+		"hour_used":    st.HourUsed,
+		"hour_limit":   st.HourLimit,
+		"day_used":     st.DayUsed,
+		"day_limit":    st.DayLimit,
+		"total_calls":  0,
+		"total_errors": 0,
 	}
 }
 
@@ -371,27 +434,15 @@ func (s *Server) reloadBackends() {
 	}
 	localBE := adapter.NewLocalBackend(allowed, s.store.DataDir())
 
-	var cli *p115.Client
+	// 115 operations are hosted by Loom: build the HTTP backend from the
+	// loom_link pairing config only. The former manual-Cookie and shared-DB
+	// bridge Cookie modes are retired (stored settings remain inert).
 	var p115BE *adapter.Cloud115Backend
 	p115Src := "none"
-	if st.P115AuthSource == "manual" {
-		if st.P115CookieSealed != "" {
-			if cookie, err := s.store.Unseal(st.P115CookieSealed); err == nil && cookie != "" {
-				if c, err := p115.NewClient(cookie, s.p115Gov); err == nil {
-					cli = c
-					p115BE = adapter.NewCloud115Backend(c, s.p115GW)
-					p115Src = "manual"
-				}
-			}
-		}
-	} else {
-		if br.Available && br.P115Cookie != "" {
-			if c, err := p115.NewClient(br.P115Cookie, s.p115Gov); err == nil {
-				cli = c
-				p115BE = adapter.NewCloud115Backend(c, s.p115GW)
-				p115Src = "loom_bridge"
-			}
-		}
+	linkCfgForBE := s.loadLoomLinkConfig()
+	if linkCfgForBE.Enabled && strings.TrimSpace(linkCfgForBE.LoomURL) != "" {
+		p115BE = adapter.NewCloud115Backend(linkCfgForBE.LoomURL, s.linkSecret(linkCfgForBE))
+		p115Src = "loom_link"
 	}
 
 	var newCD2Cli *cd2.Client
@@ -422,7 +473,6 @@ func (s *Server) reloadBackends() {
 	s.localBE = localBE
 	s.cd2Cli = newCD2Cli
 	s.cd2BE = newCD2BE
-	s.p115Cli = cli
 	s.p115BE = p115BE
 	s.p115Source = p115Src
 	s.ocrClient = ocr.NewClient(st.OCRURL)
@@ -662,18 +712,19 @@ func (s *Server) spaHandler() http.Handler {
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
-	p115Connected := s.p115Cli != nil
+	hasP115BE := s.p115BE != nil
 	cd2Connected := s.cd2BE != nil
 	ocrOn := s.ocrClient != nil && s.ocrClient.Enabled()
 	s.mu.RUnlock()
-	govSt := s.p115Gov.Status(time.Now())
+	st := s.loomP115Status(r.Context())
+	p115Connected := hasP115BE && st != nil && st.Connected
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":             true,
 		"service":        "loom-sorter",
 		"version":        s.cfg.Version,
 		"cd2_connected":  cd2Connected,
 		"p115_connected": p115Connected,
-		"p115_risk":      govSt,
+		"p115_risk":      loomP115RiskMap(st),
 		"ocr_enabled":    ocrOn,
 		"ts":             id.NowUTC(),
 	})
@@ -704,10 +755,12 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		bridgeSt, _ = s.bridge.SyncIfChanged(r.Context())
 	}
 	s.mu.RLock()
-	p115Connected := s.p115Cli != nil
+	hasP115BE := s.p115BE != nil
 	p115Src := s.p115Source
 	cd2Connected := s.cd2BE != nil
 	s.mu.RUnlock()
+	p115St := s.loomP115Status(r.Context())
+	p115Connected := hasP115BE && p115St != nil && p115St.Connected
 	linkCfg := s.loadLoomLinkConfig()
 	linkMode := s.loomLinkMode(bridgeSt, linkCfg)
 	eff115 := s.effective115Backend()
@@ -731,7 +784,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"p115_auth_source":      st.P115AuthSource,
 		"p115_access_mode":      st.P115AccessMode,
 		"effective_115_backend": eff115,
-		"p115_risk":             s.p115Gov.Status(time.Now()),
+		"p115_risk":             loomP115RiskMap(p115St),
 		"loom_link_mode":        linkMode,
 		"loom_status":           loomSt,
 		"loom_bridge":           bridgeSt,
@@ -1001,8 +1054,8 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			cur.P115CookieSealed = sealed
-			s.p115Gov.ResetCircuit()
-			_ = s.store.DeleteKV("p115_circuit_state")
+			// Legacy manual-cookie storage is retained for compat but no
+			// longer used: Loom owns the 115 connection and circuit state.
 		}
 		_ = s.store.SetJSON("app_settings", cur)
 		s.reloadBackends()

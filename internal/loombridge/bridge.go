@@ -458,12 +458,16 @@ func extractDetailOutputRef(detail string) string {
 			continue
 		}
 		rest := strings.TrimSpace(detail[idx+len(marker):])
-		for _, sep := range []string{" · ", "·", "，", "\n", "\r", "（", "("} {
+		// The alias ref is followed by " · 交接清单：..." or a newline in
+		// Loom's detail format. Split only on those structural separators —
+		// splitting on commas/brackets corrupts refs whose path happens to
+		// contain them.
+		for _, sep := range []string{" · ", "\n", "\r"} {
 			if sIdx := strings.Index(rest, sep); sIdx >= 0 {
 				rest = rest[:sIdx]
 			}
 		}
-		rest = strings.TrimSpace(rest)
+		rest = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rest), "。"))
 		if rest != "" {
 			return rest
 		}

@@ -68,6 +68,18 @@ func (sc *Scanner) runScan(ctx context.Context, be adapter.Backend, rs *rules.Ru
 		job.Truncated = false
 		job.TruncateReason = ""
 		job.UpdatedAt = now
+		// Resume callers may raise budgets to push past a previous truncation
+		// (in particular MAX_ITEMS_REACHED, where len(items) already equals the
+		// old cap and the pass would otherwise truncate immediately forever).
+		if opts.MaxItems > job.MaxItems {
+			job.MaxItems = opts.MaxItems
+		}
+		if opts.MaxDirs > job.MaxDirs {
+			job.MaxDirs = opts.MaxDirs
+		}
+		if opts.TimeBudgetSec > job.TimeBudgetSec {
+			job.TimeBudgetSec = opts.TimeBudgetSec
+		}
 	} else {
 		if opts.TimeBudgetSec <= 0 {
 			opts.TimeBudgetSec = 45
