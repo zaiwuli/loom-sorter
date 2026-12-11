@@ -245,13 +245,13 @@ func (s *Server) effectiveLibraryRoot(backend string) (string, string) {
 
 	switch backend {
 	case "cd2":
-		cd2St := s.loadCD2Settings()
+		cd2St := s.loadCD2SettingsRaw()
 		if r := strings.TrimSpace(cd2St.LibraryRoot); r != "" {
 			return r, "本机设置"
 		}
 		if name := strings.TrimSpace(effMeta.CloudRootName); name != "" {
 			base := strings.TrimRight(strings.TrimSpace(cd2St.RootPath), "/")
-			return base + "/" + strings.TrimLeft(name, "/"), "来自云锦"
+			return adapter.CleanCD2Path(base + "/" + strings.TrimLeft(name, "/")), "来自云锦"
 		}
 		if r := strings.TrimSpace(cd2St.RootPath); r != "" {
 			return r, "CD2 根目录"
@@ -1018,7 +1018,7 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if body.CD2 != nil {
-		cur := s.loadCD2Settings()
+		cur := s.loadCD2SettingsRaw()
 		if body.CD2.Enabled != nil {
 			cur.Enabled = *body.CD2.Enabled
 		}
