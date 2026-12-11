@@ -70,14 +70,13 @@ func Load() Config {
 	if workDir == "" {
 		workDir = "/work"
 	}
-	handoffDir := strings.TrimSpace(os.Getenv("SORTER_HANDOFF_DIR"))
-	if handoffDir == "" {
-		handoffDir = resolveHandoffDir(workDir, loomDataDir, baseDataDir)
-	}
-
 	mediaRoot := firstEnv("SORTER_MEDIA_ROOT", "LOOM_MEDIA_ROOT", "ZHIJI_MEDIA_ROOT")
 	if mediaRoot == "" {
 		mediaRoot = "/media"
+	}
+	handoffDir := strings.TrimSpace(os.Getenv("SORTER_HANDOFF_DIR"))
+	if handoffDir == "" {
+		handoffDir = resolveHandoffDir(workDir, mediaRoot, loomDataDir, baseDataDir)
 	}
 
 	hourly := envInt("SORTER_P115_HOURLY_LIMIT", 200)
@@ -145,9 +144,10 @@ func resolveLoomDataDir(baseDataDir string) string {
 	return baseDataDir
 }
 
-func resolveHandoffDir(workDir, loomDataDir, baseDataDir string) string {
+func resolveHandoffDir(workDir, mediaRoot, loomDataDir, baseDataDir string) string {
 	candidates := []string{
 		filepath.Join(workDir, ".loom-handoff"),
+		filepath.Join(mediaRoot, ".loom-work", ".loom-handoff"),
 		filepath.Join(loomDataDir, "handoff"),
 		filepath.Join(baseDataDir, "handoff"),
 		filepath.Join(baseDataDir, "loom", "handoff"),
@@ -157,7 +157,7 @@ func resolveHandoffDir(workDir, loomDataDir, baseDataDir string) string {
 			return dir
 		}
 	}
-	return filepath.Join(workDir, ".loom-handoff")
+	return filepath.Join(baseDataDir, "handoff")
 }
 
 func fileExists(p string) bool {

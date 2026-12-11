@@ -52,10 +52,9 @@ func defaultPluginStates() map[string]PluginState {
 	}
 }
 
-func (s *Server) loadCD2Settings() CD2Settings {
+func (s *Server) loadCD2SettingsRaw() CD2Settings {
 	st := CD2Settings{
 		RootPath:        "/115",
-		LibraryRoot:     "/115",
 		P115MountPrefix: "/115",
 		MinIntervalMs:   350,
 	}
@@ -64,10 +63,11 @@ func (s *Server) loadCD2Settings() CD2Settings {
 		st.RootPath = "/"
 	}
 	st.RootPath = adapter.CleanCD2Path(st.RootPath)
-	if strings.TrimSpace(st.LibraryRoot) == "" {
-		st.LibraryRoot = st.RootPath
+	if strings.TrimSpace(st.LibraryRoot) != "" {
+		st.LibraryRoot = adapter.CleanCD2Path(st.LibraryRoot)
+	} else {
+		st.LibraryRoot = ""
 	}
-	st.LibraryRoot = adapter.CleanCD2Path(st.LibraryRoot)
 	if strings.TrimSpace(st.P115MountPrefix) == "" {
 		st.P115MountPrefix = st.RootPath
 	}
@@ -80,6 +80,14 @@ func (s *Server) loadCD2Settings() CD2Settings {
 	}
 	if st.MinIntervalMs < 50 {
 		st.MinIntervalMs = 350
+	}
+	return st
+}
+
+func (s *Server) loadCD2Settings() CD2Settings {
+	st := s.loadCD2SettingsRaw()
+	if st.LibraryRoot == "" {
+		st.LibraryRoot = st.RootPath
 	}
 	return st
 }
@@ -152,7 +160,7 @@ func (s *Server) handleSavePlugin(w http.ResponseWriter, r *http.Request) {
 	}
 	// Sync cd2_conn toggle directly to CD2Settings.Enabled
 	if pluginID == "cd2_conn" && body.Enabled != nil {
-		cd2St := s.loadCD2Settings()
+		cd2St := s.loadCD2SettingsRaw()
 		cd2St.Enabled = *body.Enabled
 		_ = s.store.SetJSON("cd2_settings", cd2St)
 		s.reloadBackends()
@@ -340,6 +348,36 @@ func (s *Server) saveCIDPathCacheEntry(cid, cd2Path string) {
 	_ = s.store.SetJSON("cd2_cid_path_cache", m)
 }
 
+func resolveCIDToCD2Path(cid string, br loombridge.State, cd2St CD2Settings, cidCache map[string]string) (string, bool) {
+	cid = strings.TrimSpace(cid)
+	if cid == "" || cid == "0" {
+		return "", false
+	}
+	if cached, ok := cidCache[cid]; ok && cached != "" {
+		return cached, true
+	}
+	if cid == br.ExtractOutputCID {
+		if cd2St.LoomExtractPath != "" {
+			return cd2St.LoomExtractPath, true
+		}
+		if guessed := guessLoomCD2Subdir(cd2St.P115MountPrefix, br.CloudRootName, br.ExtractOutputName); guessed != "" {
+			return guessed, false
+		}
+	}
+	if cid == br.OfflineCID {
+		if cd2St.LoomOfflinePath != "" {
+			return cd2St.LoomOfflinePath, true
+		}
+		if guessed := guessLoomCD2Subdir(cd2St.P115MountPrefix, br.CloudRootName, br.OfflineName); guessed != "" {
+			return guessed, false
+		}
+	}
+	if cid == br.CloudRootCID && br.CloudRootName != "" {
+		return adapter.CleanCD2Path(path.Join(cd2St.P115MountPrefix, br.CloudRootName)), false
+	}
+	return "", false
+}
+
 // resolveLoomTaskCD2Static maps a Loom cloud task to a CD2 path with ZERO remote API calls,
 // using cached CID->path mappings, configured paths, and auto-borrowed Loom folder names.
 func (s *Server) resolveLoomTaskCD2Static(t loombridge.LoomTask, br loombridge.State, cd2St CD2Settings, cidCache map[string]string) (cd2Path string, exact bool) {
@@ -350,29 +388,8 @@ func (s *Server) resolveLoomTaskCD2Static(t loombridge.LoomTask, br loombridge.S
 	if cid == "" || cid == "0" {
 		cid = strings.TrimSpace(t.ResolvedRef)
 	}
-	if cid != "" && cid != "0" {
-		if cached, ok := cidCache[cid]; ok && cached != "" {
-			return cached, true
-		}
-		if cid == br.ExtractOutputCID {
-			if cd2St.LoomExtractPath != "" {
-				return cd2St.LoomExtractPath, true
-			}
-			if guessed := guessLoomCD2Subdir(cd2St.P115MountPrefix, br.CloudRootName, br.ExtractOutputName); guessed != "" {
-				return guessed, false
-			}
-		}
-		if cid == br.OfflineCID {
-			if cd2St.LoomOfflinePath != "" {
-				return cd2St.LoomOfflinePath, true
-			}
-			if guessed := guessLoomCD2Subdir(cd2St.P115MountPrefix, br.CloudRootName, br.OfflineName); guessed != "" {
-				return guessed, false
-			}
-		}
-		if cid == br.CloudRootCID && br.CloudRootName != "" {
-			return adapter.CleanCD2Path(path.Join(cd2St.P115MountPrefix, br.CloudRootName)), false
-		}
+	if p, exact := resolveCIDToCD2Path(cid, br, cd2St, cidCache); p != "" {
+		return p, exact
 	}
 	if t.Kind == "extract" {
 		if cd2St.LoomExtractPath != "" {

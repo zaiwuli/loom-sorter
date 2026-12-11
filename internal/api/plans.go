@@ -47,16 +47,7 @@ func (s *Server) handlePreviewPlan(w http.ResponseWriter, r *http.Request) {
 	if body.LineageID != "" {
 		overrides, _ = s.store.ListOverrides(body.LineageID)
 	}
-	pinned := map[string]bool{}
-	colls := map[string]bool{}
-	for _, ov := range overrides {
-		if ov.Field == "pin" && (ov.Value == "true" || ov.Value == "1") {
-			pinned[ov.StableKey] = true
-		}
-		if ov.Field == "collection" && (ov.Value == "true" || ov.Value == "1") {
-			colls[ov.StableKey] = true
-		}
-	}
+	pinned, colls := extractOverrideFlags(overrides)
 
 	libIdx, _ := s.store.FindLibraryDuplicates(snap.Backend, libRoot)
 	analysis := analyzer.Analyze(snap, rs, analyzer.AnalyzeOptions{
@@ -200,10 +191,13 @@ func (s *Server) handleOverridePlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	overrides, _ := s.store.ListOverrides(curPlan.LineageID)
+	pinned, colls := extractOverrideFlags(overrides)
 	libIdx, _ := s.store.FindLibraryDuplicates(snap.Backend, curPlan.LibraryRoot)
 	analysis := analyzer.Analyze(snap, rs, analyzer.AnalyzeOptions{
 		LibraryIndex:   libIdx,
 		LockedDirRefs:  s.activeLockedRefs(r.Context(), snap.Backend),
+		PinnedKeys:     pinned,
+		CollectionKeys: colls,
 		FolderPolicies: s.folderPolicyMap(snap.Backend),
 	})
 	built := planner.BuildPlan(planner.BuildInput{
@@ -441,28 +435,48 @@ func (s *Server) handleRunPlan(w http.ResponseWriter, r *http.Request) {
 		plan.ApprovedAt = now
 	}
 
-	if body.LoomTaskID > 0 {
-		_ = s.saveLoomTaskState(fmt.Sprintf("%d", body.LoomTaskID), loomTaskSortState{
-			SortStatus: "sorted",
-			LastPlanID: plan.ID,
-		})
-		s.notifyLoomTaskSorted(body.LoomTaskID, plan.ID)
-	}
-
 	if r.URL.Query().Get("sync") == "1" {
 		run, err := s.exec.Execute(r.Context(), plan, be)
 		if err != nil {
 			writeErr(w, http.StatusConflict, "EXECUTE_FAILED", err.Error())
 			return
 		}
+		if body.LoomTaskID > 0 && run.Status == "completed" && run.Counters.Failed == 0 {
+			s.markLoomTaskSorted(body.LoomTaskID, plan.ID)
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"plan": plan, "run": run})
 		return
 	}
 
 	go func() {
-		_, _ = s.exec.Execute(context.Background(), plan, be)
+		run, err := s.exec.Execute(context.Background(), plan, be)
+		if body.LoomTaskID > 0 && err == nil && run.Status == "completed" && run.Counters.Failed == 0 {
+			s.markLoomTaskSorted(body.LoomTaskID, plan.ID)
+		}
 	}()
 	writeJSON(w, http.StatusAccepted, map[string]any{"accepted": true, "plan": plan})
+}
+
+func extractOverrideFlags(overrides []storage.PlanOverride) (pinned, colls map[string]bool) {
+	pinned = map[string]bool{}
+	colls = map[string]bool{}
+	for _, ov := range overrides {
+		switch ov.Field {
+		case "pin":
+			if ov.Value == "true" || ov.Value == "1" {
+				pinned[ov.StableKey] = true
+			} else {
+				delete(pinned, ov.StableKey)
+			}
+		case "collection":
+			if ov.Value == "true" || ov.Value == "1" {
+				colls[ov.StableKey] = true
+			} else {
+				delete(colls, ov.StableKey)
+			}
+		}
+	}
+	return pinned, colls
 }
 
 func (s *Server) handleDiscardPlan(w http.ResponseWriter, r *http.Request) {
