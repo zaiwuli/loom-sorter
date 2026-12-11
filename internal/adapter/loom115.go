@@ -192,6 +192,9 @@ func (c *Cloud115Backend) doJSON(ctx context.Context, method, urlPath string, qu
 	resp, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
+			if write {
+				return nil, &AdapterError{Code: "LOOM_LINK_CANCELED", Uncertain: true, Message: ctx.Err().Error()}
+			}
 			return nil, ctx.Err()
 		}
 		code := "LOOM_LINK_UNAVAILABLE"
@@ -204,6 +207,9 @@ func (c *Cloud115Backend) doJSON(ctx context.Context, method, urlPath string, qu
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
 	if err != nil {
 		if ctx.Err() != nil {
+			if write {
+				return nil, &AdapterError{Code: "LOOM_LINK_CANCELED", Uncertain: true, Message: ctx.Err().Error()}
+			}
 			return nil, ctx.Err()
 		}
 		return nil, &AdapterError{Code: "LOOM_LINK_READ_FAILED", Uncertain: write}
@@ -482,7 +488,7 @@ func (c *Cloud115Backend) MoveRename(ctx context.Context, src storage.BackendRef
 }
 
 func (c *Cloud115Backend) DeleteEmptyDir(ctx context.Context, ref storage.BackendRef) error {
-	if ref.FID == "" {
+	if ref.FID == "" || ref.FID == "0" {
 		return errors.New("P115_FID_REQUIRED")
 	}
 	q := url.Values{
@@ -514,7 +520,7 @@ func (c *Cloud115Backend) DeleteEmptyDir(ctx context.Context, ref storage.Backen
 }
 
 func (c *Cloud115Backend) Purge(ctx context.Context, ref storage.BackendRef) error {
-	if ref.FID == "" {
+	if ref.FID == "" || ref.FID == "0" {
 		return errors.New("P115_FID_REQUIRED")
 	}
 	if _, err := c.doJSON(ctx, http.MethodPost, "/api/v1/link/p115/delete", nil, map[string]any{

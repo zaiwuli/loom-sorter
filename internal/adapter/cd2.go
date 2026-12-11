@@ -263,6 +263,9 @@ func (c *CD2Backend) MoveRename(ctx context.Context, src storage.BackendRef, dst
 	if finalName == "" {
 		finalName = srcName
 	}
+	if finalName == "." || finalName == ".." || strings.ContainsAny(finalName, "/\\") {
+		return OpResult{}, fmt.Errorf("INVALID_DST_NAME: %s", finalName)
+	}
 	finalPath := CleanCD2Path(path.Join(dstDir, finalName))
 
 	if finalPath == srcPath {
@@ -271,20 +274,36 @@ func (c *CD2Backend) MoveRename(ctx context.Context, src storage.BackendRef, dst
 		}, nil
 	}
 
-	// Strict anti-overwrite check before mutating remote cloud state.
-	if _, exists, err := c.Stat(ctx, storage.BackendRef{Path: finalPath}); err == nil && exists {
+	// Strict anti-overwrite check (fail-closed) before mutating remote cloud state.
+	if _, exists, err := c.Stat(ctx, storage.BackendRef{Path: finalPath}); err != nil {
+		return OpResult{}, err
+	} else if exists {
 		return OpResult{}, fmt.Errorf("TARGET_EXISTS: %s", finalPath)
+	}
+	if dstDir != srcParent && finalName != srcName {
+		stagingPath := CleanCD2Path(path.Join(dstDir, srcName))
+		if _, exists, err := c.Stat(ctx, storage.BackendRef{Path: stagingPath}); err != nil {
+			return OpResult{}, err
+		} else if exists {
+			return OpResult{}, fmt.Errorf("TARGET_EXISTS: %s", stagingPath)
+		}
 	}
 
 	curPath := srcPath
+	moved := false
 	if dstDir != srcParent {
 		if _, err := c.Client.MoveFile(ctx, []string{curPath}, dstDir, cd2.ConflictSkip); err != nil {
 			return OpResult{}, err
 		}
 		curPath = CleanCD2Path(path.Join(dstDir, srcName))
+		moved = true
 	}
 	if finalName != srcName {
 		if _, err := c.Client.RenameFile(ctx, curPath, finalName); err != nil {
+			if moved {
+				c.InvalidateDirCache(srcParent, dstDir)
+				return OpResult{}, &AdapterError{Code: "MOVE_RENAME_PARTIAL", Uncertain: true, Message: err.Error()}
+			}
 			return OpResult{}, err
 		}
 		curPath = finalPath
@@ -326,6 +345,9 @@ func (c *CD2Backend) Purge(ctx context.Context, ref storage.BackendRef) error {
 		return errors.New("CD2_NOT_CONNECTED")
 	}
 	target := CleanCD2Path(ref.Path)
+	if target == "/" || !strings.Contains(target, "/.sorter-trash/") || strings.HasSuffix(target, "/.sorter-trash") {
+		return fmt.Errorf("PURGE_RESTRICTED_TO_SORTER_TRASH: %s", target)
+	}
 	if _, err := c.Client.DeleteFilePermanently(ctx, target); err != nil {
 		return fmt.Errorf("cd2 permanent delete failed (refusing silent downgrade): %w", err)
 	}

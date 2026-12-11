@@ -90,17 +90,18 @@ func (l *LocalBackend) ValidatePath(raw string) (string, error) {
 	if l.dataDir != "" && isWithinRoot(resolved, l.dataDir) {
 		return "", errors.New("FORBIDDEN_DATA_DIR")
 	}
-	if len(l.allowedRoots) > 0 {
-		ok := false
-		for _, root := range l.allowedRoots {
-			if isWithinRoot(resolved, root) {
-				ok = true
-				break
-			}
+	if len(l.allowedRoots) == 0 {
+		return "", errors.New("NO_ALLOWED_ROOTS_CONFIGURED")
+	}
+	ok := false
+	for _, root := range l.allowedRoots {
+		if isWithinRoot(resolved, root) {
+			ok = true
+			break
 		}
-		if !ok {
-			return "", fmt.Errorf("PATH_OUTSIDE_ALLOWED_ROOTS: %s", resolved)
-		}
+	}
+	if !ok {
+		return "", fmt.Errorf("PATH_OUTSIDE_ALLOWED_ROOTS: %s", resolved)
 	}
 	return resolved, nil
 }
