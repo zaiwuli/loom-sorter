@@ -131,9 +131,7 @@ func NewServer(cfg config.Config, store *storage.Store, webFS fs.FS) (*Server, e
 		s.notifyRunFinished(run, plan)
 	}
 	s.exec.OnRunPaused = func(run storage.RunRecord, reason string) {
-		if strings.HasPrefix(reason, "LOOM_CIRCUIT_OPEN") || strings.HasPrefix(reason, "P115_RISK_STOPPED") {
-			s.notifyRunPausedCircuit(run, reason)
-		}
+		s.notifyRunPausedCircuit(run, reason)
 	}
 
 	// S-SAF-14: Crash recovery for any interrupted runs on startup
@@ -981,32 +979,33 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 	var body struct {
+		// Pointer fields: nil = field absent (keep existing value), non-nil
+		// (including pointer to "") = explicit update/clear. This makes
+		// partial PUTs safe against wiping sibling settings.
 		CD2 *struct {
-			Enabled         bool   `json:"enabled"`
-			Address         string `json:"address"`
-			Username        string `json:"username"`
-			Password        string `json:"password"`
-			ClearPassword   bool   `json:"clear_password"`
-			APIToken        string `json:"api_token"`
-			ClearAPIToken   bool   `json:"clear_api_token"`
-			RootPath        string `json:"root_path"`
-			LibraryRoot     string `json:"library_root"`
-			P115MountPrefix string `json:"p115_mount_prefix"`
-			LoomExtractPath string `json:"loom_extract_path"`
-			LoomOfflinePath string `json:"loom_offline_path"`
-			MinIntervalMs   int    `json:"min_interval_ms"`
+			Enabled         *bool   `json:"enabled"`
+			Address         *string `json:"address"`
+			Username        *string `json:"username"`
+			Password        *string `json:"password"`
+			ClearPassword   bool    `json:"clear_password"`
+			APIToken        *string `json:"api_token"`
+			ClearAPIToken   bool    `json:"clear_api_token"`
+			RootPath        *string `json:"root_path"`
+			LibraryRoot     *string `json:"library_root"`
+			P115MountPrefix *string `json:"p115_mount_prefix"`
+			LoomExtractPath *string `json:"loom_extract_path"`
+			LoomOfflinePath *string `json:"loom_offline_path"`
+			MinIntervalMs   *int    `json:"min_interval_ms"`
 		} `json:"cd2"`
 		App *struct {
-			LocalMediaRoot     string `json:"local_media_root"`
-			LocalLibraryRoot   string `json:"local_library_root"`
-			P115LibraryRootCID string `json:"p115_library_root_cid"`
-			P115AuthSource     string `json:"p115_auth_source"`
-			P115AccessMode     string `json:"p115_access_mode"`
-			TrashRetentionDays int    `json:"trash_retention_days"`
-			OCRURL             string `json:"ocr_url"`
-			P115Cookie         string `json:"p115_cookie"`
-			ClearP115Cookie    bool   `json:"clear_p115_cookie"`
-			NotifyViaLoom      *bool  `json:"notify_via_loom"`
+			LocalMediaRoot     *string `json:"local_media_root"`
+			LocalLibraryRoot   *string `json:"local_library_root"`
+			P115LibraryRootCID *string `json:"p115_library_root_cid"`
+			P115AuthSource     *string `json:"p115_auth_source"`
+			P115AccessMode     *string `json:"p115_access_mode"`
+			TrashRetentionDays *int    `json:"trash_retention_days"`
+			OCRURL             *string `json:"ocr_url"`
+			NotifyViaLoom      *bool   `json:"notify_via_loom"`
 		} `json:"app"`
 		Handoff *struct {
 			Enabled            bool   `json:"enabled"`
@@ -1037,33 +1036,47 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 
 	if body.CD2 != nil {
 		cur := s.loadCD2Settings()
-		cur.Enabled = body.CD2.Enabled
-		cur.Address = strings.TrimSpace(body.CD2.Address)
-		cur.Username = strings.TrimSpace(body.CD2.Username)
-		if strings.TrimSpace(body.CD2.RootPath) != "" {
-			cur.RootPath = adapter.CleanCD2Path(body.CD2.RootPath)
+		if body.CD2.Enabled != nil {
+			cur.Enabled = *body.CD2.Enabled
 		}
-		if strings.TrimSpace(body.CD2.LibraryRoot) != "" {
-			cur.LibraryRoot = adapter.CleanCD2Path(body.CD2.LibraryRoot)
+		if body.CD2.Address != nil {
+			cur.Address = strings.TrimSpace(*body.CD2.Address)
 		}
-		if strings.TrimSpace(body.CD2.P115MountPrefix) != "" {
-			cur.P115MountPrefix = adapter.CleanCD2Path(body.CD2.P115MountPrefix)
+		if body.CD2.Username != nil {
+			cur.Username = strings.TrimSpace(*body.CD2.Username)
 		}
-		cur.LoomExtractPath = strings.TrimSpace(body.CD2.LoomExtractPath)
-		if cur.LoomExtractPath != "" {
-			cur.LoomExtractPath = adapter.CleanCD2Path(cur.LoomExtractPath)
+		if body.CD2.RootPath != nil && strings.TrimSpace(*body.CD2.RootPath) != "" {
+			cur.RootPath = adapter.CleanCD2Path(*body.CD2.RootPath)
 		}
-		cur.LoomOfflinePath = strings.TrimSpace(body.CD2.LoomOfflinePath)
-		if cur.LoomOfflinePath != "" {
-			cur.LoomOfflinePath = adapter.CleanCD2Path(cur.LoomOfflinePath)
+		if body.CD2.LibraryRoot != nil {
+			if strings.TrimSpace(*body.CD2.LibraryRoot) == "" {
+				cur.LibraryRoot = ""
+			} else {
+				cur.LibraryRoot = adapter.CleanCD2Path(*body.CD2.LibraryRoot)
+			}
 		}
-		if body.CD2.MinIntervalMs >= 50 && body.CD2.MinIntervalMs <= 10000 {
-			cur.MinIntervalMs = body.CD2.MinIntervalMs
+		if body.CD2.P115MountPrefix != nil && strings.TrimSpace(*body.CD2.P115MountPrefix) != "" {
+			cur.P115MountPrefix = adapter.CleanCD2Path(*body.CD2.P115MountPrefix)
+		}
+		if body.CD2.LoomExtractPath != nil {
+			cur.LoomExtractPath = strings.TrimSpace(*body.CD2.LoomExtractPath)
+			if cur.LoomExtractPath != "" {
+				cur.LoomExtractPath = adapter.CleanCD2Path(cur.LoomExtractPath)
+			}
+		}
+		if body.CD2.LoomOfflinePath != nil {
+			cur.LoomOfflinePath = strings.TrimSpace(*body.CD2.LoomOfflinePath)
+			if cur.LoomOfflinePath != "" {
+				cur.LoomOfflinePath = adapter.CleanCD2Path(cur.LoomOfflinePath)
+			}
+		}
+		if body.CD2.MinIntervalMs != nil && *body.CD2.MinIntervalMs >= 50 && *body.CD2.MinIntervalMs <= 10000 {
+			cur.MinIntervalMs = *body.CD2.MinIntervalMs
 		}
 		if body.CD2.ClearPassword {
 			cur.PasswordSealed = ""
-		} else if body.CD2.Password != "" {
-			sealed, err := s.store.Seal(body.CD2.Password)
+		} else if body.CD2.Password != nil && *body.CD2.Password != "" {
+			sealed, err := s.store.Seal(*body.CD2.Password)
 			if err != nil {
 				writeErr(w, http.StatusInternalServerError, "SEAL_ERROR", err.Error())
 				return
@@ -1072,8 +1085,8 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if body.CD2.ClearAPIToken {
 			cur.APITokenSealed = ""
-		} else if strings.TrimSpace(body.CD2.APIToken) != "" {
-			sealed, err := s.store.Seal(strings.TrimSpace(body.CD2.APIToken))
+		} else if body.CD2.APIToken != nil && strings.TrimSpace(*body.CD2.APIToken) != "" {
+			sealed, err := s.store.Seal(strings.TrimSpace(*body.CD2.APIToken))
 			if err != nil {
 				writeErr(w, http.StatusInternalServerError, "SEAL_ERROR", err.Error())
 				return
@@ -1086,25 +1099,27 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 
 	if body.App != nil {
 		cur := s.loadAppSettings()
-		if body.App.LocalMediaRoot != "" {
-			cur.LocalMediaRoot = body.App.LocalMediaRoot
+		if body.App.LocalMediaRoot != nil {
+			cur.LocalMediaRoot = *body.App.LocalMediaRoot
 		}
-		if body.App.LocalLibraryRoot != "" {
-			cur.LocalLibraryRoot = body.App.LocalLibraryRoot
+		if body.App.LocalLibraryRoot != nil {
+			cur.LocalLibraryRoot = *body.App.LocalLibraryRoot
 		}
-		if body.App.P115LibraryRootCID != "" {
-			cur.P115LibraryRootCID = body.App.P115LibraryRootCID
+		if body.App.P115LibraryRootCID != nil {
+			cur.P115LibraryRootCID = *body.App.P115LibraryRootCID
 		}
-		if body.App.P115AuthSource == "loom" || body.App.P115AuthSource == "manual" {
-			cur.P115AuthSource = body.App.P115AuthSource
+		if body.App.P115AuthSource != nil && (*body.App.P115AuthSource == "loom" || *body.App.P115AuthSource == "manual") {
+			cur.P115AuthSource = *body.App.P115AuthSource
 		}
-		if body.App.P115AccessMode == "auto" || body.App.P115AccessMode == "cd2" || body.App.P115AccessMode == "p115" {
-			cur.P115AccessMode = body.App.P115AccessMode
+		if body.App.P115AccessMode != nil && (*body.App.P115AccessMode == "auto" || *body.App.P115AccessMode == "cd2" || *body.App.P115AccessMode == "p115") {
+			cur.P115AccessMode = *body.App.P115AccessMode
 		}
-		if body.App.TrashRetentionDays >= 7 && body.App.TrashRetentionDays <= 90 {
-			cur.TrashRetentionDays = body.App.TrashRetentionDays
+		if body.App.TrashRetentionDays != nil && *body.App.TrashRetentionDays >= 7 && *body.App.TrashRetentionDays <= 90 {
+			cur.TrashRetentionDays = *body.App.TrashRetentionDays
 		}
-		cur.OCRURL = strings.TrimRight(strings.TrimSpace(body.App.OCRURL), "/")
+		if body.App.OCRURL != nil {
+			cur.OCRURL = strings.TrimRight(strings.TrimSpace(*body.App.OCRURL), "/")
+		}
 		// Manual 115 Cookie is retired: always clear any legacy sealed value
 		// on save (Loom owns the 115 connection and circuit state). Any
 		// p115_cookie sent by older clients is ignored.

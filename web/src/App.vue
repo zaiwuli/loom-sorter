@@ -135,7 +135,7 @@ function openConnectionConfig(pluginId) {
 }
 
 function openWorkbenchForTask(task) {
-  tab.value = 'workbench'
+  switchTab('workbench')
   setTimeout(() => {
     workbenchRef.value?.openTaskInBrowser?.(task)
   }, 0)
@@ -230,16 +230,11 @@ onUnmounted(() => {
     <!-- Desktop Sidebar Rail (256px, matching Loom) -->
     <aside class="hidden md:flex md:w-64 shrink-0 flex-col px-3.5 py-5 gap-6 bg-canvas select-none">
       <!-- Brand Header -->
-      <div class="px-2 flex items-center justify-between gap-2">
-        <div class="flex items-center gap-3 min-w-0">
-          <LoomMark :size="40" />
-          <div class="min-w-0">
-            <div class="flex items-center gap-1.5">
-              <span class="font-bold text-lg tracking-tight text-ink leading-none">云锦</span>
-              <span class="px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-accent/10 text-accent leading-none">整理</span>
-            </div>
-            <div class="text-[11px] text-ink-muted mt-1 truncate">v{{ overview.version || '1.2.0' }}</div>
-          </div>
+      <div class="flex items-center gap-3 px-2.5">
+        <LoomMark :size="40" />
+        <div class="flex items-baseline gap-2 min-w-0">
+          <span class="font-bold text-xl tracking-tight text-ink">云锦整理</span>
+          <span class="text-xs font-mono num-tabular text-ink-muted">v{{ overview.version || '1.2.0' }}</span>
         </div>
       </div>
 
@@ -271,8 +266,8 @@ onUnmounted(() => {
       </nav>
 
       <!-- Pinned Telemetry Footer (matching Loom) -->
-      <div class="rounded-xl border border-subtle bg-surface px-3.5 py-2.5 flex items-center justify-between gap-2.5 text-xs">
-        <div class="min-w-0 space-y-1">
+      <div class="rounded-xl border border-subtle bg-surface px-3.5 py-2.5 flex items-center justify-between gap-2.5 text-sm">
+        <div class="min-w-0 space-y-0.5">
           <div class="flex items-center gap-2 text-ink font-medium">
             <span class="w-2 h-2 rounded-full shrink-0" :class="is115Online ? 'bg-emerald-500' : 'bg-amber-500'" />
             <span class="truncate">{{ is115Online ? '115 在线' : '115 未连接' }}</span>
@@ -300,6 +295,7 @@ onUnmounted(() => {
       <header class="h-14 px-4 sm:px-6 bg-surface/90 backdrop-blur-md border-b border-subtle sticky top-0 z-20 flex items-center justify-between gap-3 shrink-0">
         <div class="flex items-center gap-2.5 min-w-0">
           <LoomMark :size="30" class="md:hidden" />
+          <span class="md:hidden font-bold text-base text-ink shrink-0">云锦整理</span>
           <div v-if="tab === 'settings' && settingsSubTitle" class="flex items-center gap-2 min-w-0 text-sm">
             <button
               type="button"

@@ -211,10 +211,12 @@ func (s *Server) reconcileHandoffOnce(ctx context.Context, force bool) ([]storag
 	// poll, link notify) coalesce into one follow-up round instead of
 	// scanning the same manifests in parallel and burning Loom budget.
 	if !s.reconcileMu.TryLock() {
-		s.reconcileAgain.Store(true)
+		// Order matters: publish force BEFORE again so the running loop can
+		// never observe again=true with a stale force=false.
 		if force {
 			s.reconcileForce.Store(true)
 		}
+		s.reconcileAgain.Store(true)
 		return nil, nil
 	}
 	defer s.reconcileMu.Unlock()
@@ -224,6 +226,10 @@ func (s *Server) reconcileHandoffOnce(ctx context.Context, force bool) ([]storag
 		results, err := s.reconcileRound(ctx, curForce)
 		all = append(all, results...)
 		if err != nil {
+			// Don't leak coalesce flags from a failed round into the next
+			// unrelated trigger.
+			s.reconcileAgain.CompareAndSwap(true, false)
+			s.reconcileForce.CompareAndSwap(true, false)
 			return all, err
 		}
 		if !s.reconcileAgain.CompareAndSwap(true, false) {
@@ -442,7 +448,34 @@ func (s *Server) processHandoffManifest(ctx context.Context, m handoff.Manifest,
 		if beErr != nil {
 			rec.Status = "partial"
 			rec.Detail = "自动执行失败（后端不可用），计划已生成待人工确认：" + beErr.Error()
+			s.notifyViaLoomAsync(loomNotifyPayload{
+				Event: "auto_safe_backend_unavailable",
+				Level: "failed",
+				Title: "整理执行失败",
+				Fields: []loomNotifyField{
+					{Label: "任务名称", Value: m.Source.Name, Code: true},
+					{Label: "计划ID", Value: plan.ID, Code: true},
+					{Label: "原因", Value: beErr.Error(), Code: true},
+				},
+				TaskID: func() int64 { id, _ := strconv.ParseInt(strings.TrimSpace(m.TaskID), 10, 64); return id }(),
+				PlanID: plan.ID,
+			})
 			return save()
+		}
+		taskIDInt, _ := strconv.ParseInt(strings.TrimSpace(m.TaskID), 10, 64)
+		notifyAutoSafe := func(level, title, detail string, run storage.RunRecord) {
+			fields := []loomNotifyField{
+				{Label: "任务名称", Value: m.Source.Name, Code: true},
+				{Label: "计划ID", Value: plan.ID, Code: true},
+				{Label: "统计", Value: fmt.Sprintf("完成 %d · 跳过 %d · 失败 %d", run.Counters.Applied, run.Counters.Skipped, run.Counters.Failed)},
+			}
+			if detail != "" {
+				fields = append(fields, loomNotifyField{Label: "说明", Value: detail})
+			}
+			s.notifyViaLoomAsync(loomNotifyPayload{
+				Event: "auto_safe_finished", Level: level, Title: title,
+				Fields: fields, TaskID: taskIDInt, PlanID: plan.ID, RunID: run.ID,
+			})
 		}
 		execCtx, execCancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		run, execErr := s.exec.Execute(execCtx, plan, be2)
@@ -452,6 +485,7 @@ func (s *Server) processHandoffManifest(ctx context.Context, m handoff.Manifest,
 		if execErr == nil && run.Status == "completed" && run.Counters.Failed == 0 {
 			rec.Status = "accepted"
 			rec.Detail = "已按 auto_safe 自动执行整理"
+			notifyAutoSafe("done", "整理完成", "", run)
 			if taskID, perr := strconv.ParseInt(strings.TrimSpace(m.TaskID), 10, 64); perr == nil && taskID > 0 {
 				_ = s.saveLoomTaskState(fmt.Sprintf("%d", taskID), loomTaskSortState{SortStatus: "sorted", LastPlanID: plan.ID})
 				s.notifyLoomTaskSorted(taskID, plan.ID)
@@ -462,8 +496,10 @@ func (s *Server) processHandoffManifest(ctx context.Context, m handoff.Manifest,
 		rec.Status = "partial"
 		if execErr != nil {
 			rec.Detail = "自动执行失败，计划部分执行待人工确认：" + execErr.Error()
+			notifyAutoSafe("failed", "整理执行失败", execErr.Error(), run)
 		} else {
 			rec.Detail = fmt.Sprintf("自动执行未完全成功（run=%s failed=%d skipped=%d），计划待人工确认", run.Status, run.Counters.Failed, run.Counters.Skipped)
+			notifyAutoSafe("warn", "整理部分失败", rec.Detail, run)
 		}
 		return save()
 	}

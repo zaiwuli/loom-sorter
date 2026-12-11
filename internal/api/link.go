@@ -71,6 +71,14 @@ func (s *Server) loadLoomLinkConfig() LoomLinkConfig {
 	return cfg
 }
 
+// noRedirectClient builds an HTTP client that never follows redirects, so
+// the X-Link-Secret header cannot leak to a redirect target host.
+func noRedirectClient(timeout time.Duration) *http.Client {
+	return &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+}
+
 func (s *Server) saveLoomLinkConfig(cfg LoomLinkConfig) error {
 	s.linkCfgMu.Lock()
 	defer s.linkCfgMu.Unlock()
@@ -181,6 +189,15 @@ func (s *Server) upsertLinkedLoomTasks(incoming ...loombridge.LoomTask) {
 			t.ResolvedBackend = "p115"
 			t.ResolvedRef = t.TargetCID
 		}
+		// Expand root-aliased local refs (media:/..., work:/...) to absolute
+		// paths using the stored handoff roots, same as the notify path, so
+		// HTTP-only deployments can organize local extract outputs.
+		if t.ResolvedBackend == "local" && (strings.HasPrefix(t.ResolvedRef, "media:/") || strings.HasPrefix(t.ResolvedRef, "work:/")) {
+			hc := s.loadHandoffConfig()
+			if resolved, err := handoff.ResolveLocalRef(t.ResolvedRef, hc.MediaRoot, hc.WorkDir); err == nil {
+				t.ResolvedRef = resolved
+			}
+		}
 		byID[t.ID] = t
 	}
 	merged := make([]loombridge.LoomTask, 0, len(byID))
@@ -272,10 +289,8 @@ func (s *Server) handleSaveLink(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
-	cur := s.loadLoomLinkConfig()
-	if body.Enabled != nil {
-		cur.Enabled = *body.Enabled
-	}
+	// Pre-validate/normalize/seal outside the lock; apply atomically inside it.
+	var normLoomURL, normSelfURL *string
 	if strings.TrimSpace(body.LoomURL) != "" || body.Enabled != nil {
 		u, err := normalizeHTTPURL(body.LoomURL)
 		if err != nil {
@@ -288,7 +303,7 @@ func (s *Server) handleSaveLink(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		cur.LoomURL = u
+		normLoomURL = &u
 	}
 	if strings.TrimSpace(body.SelfURL) != "" {
 		u, err := normalizeHTTPURL(body.SelfURL)
@@ -296,22 +311,36 @@ func (s *Server) handleSaveLink(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "INVALID_SELF_URL", err.Error())
 			return
 		}
-		cur.SelfURL = u
+		normSelfURL = &u
 	}
-	if body.OnNotifyMode != "" {
-		cur.OnNotifyMode = normalizeNotifyMode(body.OnNotifyMode)
-	}
-	if body.AllowAutoExecute != nil {
-		cur.AllowAutoExecute = *body.AllowAutoExecute
-	}
-	if body.ClearSecret {
-		cur.SecretSealed = ""
-	} else if strings.TrimSpace(body.Secret) != "" {
+	var sealedSecret *string
+	if !body.ClearSecret && strings.TrimSpace(body.Secret) != "" {
 		if sealed, err := s.store.Seal(strings.TrimSpace(body.Secret)); err == nil {
-			cur.SecretSealed = sealed
+			sealedSecret = &sealed
 		}
 	}
-	if err := s.saveLoomLinkConfig(cur); err != nil {
+	if err := s.updateLoomLinkConfig(func(cur *LoomLinkConfig) {
+		if body.Enabled != nil {
+			cur.Enabled = *body.Enabled
+		}
+		if normLoomURL != nil {
+			cur.LoomURL = *normLoomURL
+		}
+		if normSelfURL != nil {
+			cur.SelfURL = *normSelfURL
+		}
+		if body.OnNotifyMode != "" {
+			cur.OnNotifyMode = normalizeNotifyMode(body.OnNotifyMode)
+		}
+		if body.AllowAutoExecute != nil {
+			cur.AllowAutoExecute = *body.AllowAutoExecute
+		}
+		if body.ClearSecret {
+			cur.SecretSealed = ""
+		} else if sealedSecret != nil {
+			cur.SecretSealed = *sealedSecret
+		}
+	}); err != nil {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", err.Error())
 		return
 	}
@@ -392,7 +421,7 @@ func (s *Server) handlePairWithLoom(w http.ResponseWriter, r *http.Request) {
 	if secret != "" {
 		req.Header.Set("X-Link-Secret", secret)
 	}
-	cli := &http.Client{Timeout: 8 * time.Second}
+	cli := noRedirectClient(8 * time.Second)
 	resp, err := cli.Do(req)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "无法连接到 Loom：" + err.Error()})
@@ -426,28 +455,38 @@ func (s *Server) handlePairWithLoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cur.Enabled = true
-	cur.LoomURL = loomURL
-	cur.SelfURL = selfURL
-	if body.OnNotifyMode != "" {
-		cur.OnNotifyMode = normalizeNotifyMode(body.OnNotifyMode)
-	}
-	if body.AllowAutoExecute != nil {
-		cur.AllowAutoExecute = *body.AllowAutoExecute
-	}
+	var sealedSecret string
 	if secret != "" {
-		if sealed, err := s.store.Seal(secret); err == nil {
-			cur.SecretSealed = sealed
+		if sealed, serr := s.store.Seal(secret); serr == nil {
+			sealedSecret = sealed
 		}
 	}
-	cur.CloudRootCID = hs.CloudRootCID
-	cur.CloudRootName = hs.CloudRootName
-	cur.ExtractOutputCID = hs.ExtractOutputCID
-	cur.ExtractOutputName = hs.ExtractOutputName
-	cur.OfflineCID = hs.OfflineCID
-	cur.OfflineName = hs.OfflineName
-	cur.LastPairedAt = id.NowUTC()
-	_ = s.saveLoomLinkConfig(cur)
+	pairedAt := id.NowUTC()
+	if err := s.updateLoomLinkConfig(func(c *LoomLinkConfig) {
+		c.Enabled = true
+		c.LoomURL = loomURL
+		c.SelfURL = selfURL
+		if body.OnNotifyMode != "" {
+			c.OnNotifyMode = normalizeNotifyMode(body.OnNotifyMode)
+		}
+		if body.AllowAutoExecute != nil {
+			c.AllowAutoExecute = *body.AllowAutoExecute
+		}
+		if sealedSecret != "" {
+			c.SecretSealed = sealedSecret
+		}
+		c.CloudRootCID = hs.CloudRootCID
+		c.CloudRootName = hs.CloudRootName
+		c.ExtractOutputCID = hs.ExtractOutputCID
+		c.ExtractOutputName = hs.ExtractOutputName
+		c.OfflineCID = hs.OfflineCID
+		c.OfflineName = hs.OfflineName
+		c.LastPairedAt = pairedAt
+	}); err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "保存配对配置失败：" + err.Error()})
+		return
+	}
+	cur = s.loadLoomLinkConfig()
 	s.reloadBackends()
 
 	// Immediately sync Loom tasks over HTTP
@@ -793,7 +832,7 @@ func (s *Server) pullTasksFromLoomHTTP(ctx context.Context, cfg LoomLinkConfig) 
 	if sec := s.linkSecret(cfg); sec != "" {
 		req.Header.Set("X-Link-Secret", sec)
 	}
-	cli := &http.Client{Timeout: 6 * time.Second}
+	cli := noRedirectClient(6 * time.Second)
 	resp, err := cli.Do(req)
 	if err != nil || resp.StatusCode >= 400 {
 		if resp != nil {
@@ -859,7 +898,7 @@ func (s *Server) notifyLoomTaskSorted(taskID int64, planID string) {
 		if sec := s.linkSecret(cfg); sec != "" {
 			req.Header.Set("X-Link-Secret", sec)
 		}
-		cli := &http.Client{Timeout: 6 * time.Second}
+		cli := noRedirectClient(6 * time.Second)
 		resp, err := cli.Do(req)
 		if err == nil && resp != nil {
 			resp.Body.Close()
@@ -880,7 +919,7 @@ func (s *Server) fetchLinkedLoomLocks(ctx context.Context) []string {
 	if sec := s.linkSecret(cfg); sec != "" {
 		req.Header.Set("X-Link-Secret", sec)
 	}
-	cli := &http.Client{Timeout: 3 * time.Second}
+	cli := noRedirectClient(3 * time.Second)
 	resp, err := cli.Do(req)
 	if err != nil || resp.StatusCode >= 400 {
 		if resp != nil {

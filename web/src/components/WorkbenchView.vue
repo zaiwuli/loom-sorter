@@ -94,6 +94,17 @@ function onEntryDblClick(entry) {
   loadDir(entry.ref)
 }
 
+// 等待 App 的 overview 加载完成再选后端，避免深链直达时 overview 尚空、
+// effectiveBackend 落回默认 'cd2' 导致误报未连接。
+async function waitOverviewReady(maxMs = 3000) {
+  const started = Date.now()
+  while (Date.now() - started < maxMs) {
+    const ov = props.overview
+    if (ov && (ov.effective_115_backend || ov.cd2_connected !== undefined || ov.p115_connected !== undefined)) return
+    await new Promise((r) => setTimeout(r, 100))
+  }
+}
+
 async function openTaskInBrowser(task) {
   step.value = 'select'
   locateNotice.value = ''
@@ -108,6 +119,7 @@ async function openTaskInBrowser(task) {
   }
 
   storageKind.value = 'cloud115'
+  await waitOverviewReady()
   const be = effectiveBackend.value
   if (be === 'cd2') {
     try {
@@ -251,7 +263,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="max-w-6xl mx-auto space-y-4">
+  <div class="space-y-4">
     <!-- 3-Step Stepper Header -->
     <div class="loom-panel rounded-xl px-4 py-3 flex items-center justify-between gap-3 flex-wrap">
       <div class="flex items-center gap-2 text-xs font-medium flex-wrap">

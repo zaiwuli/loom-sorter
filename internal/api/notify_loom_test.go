@@ -1,11 +1,13 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -140,6 +142,93 @@ func TestNotifyRunFinishedLevels(t *testing.T) {
 	joined := strings.Join(levels, ",")
 	if !strings.Contains(joined, "done:整理完成") || !strings.Contains(joined, "warn:整理部分失败") {
 		t.Fatalf("unexpected levels (async order may vary): %v", levels)
+	}
+}
+
+// TestNotifyEarlyExecuteFailureAndPauseClassification covers silent-failure
+// paths: a pre-run execution failure (plan not approved) still notifies, and
+// pause reasons map to the right titles/levels. Redirects must not be followed.
+func TestNotifyEarlyExecuteFailureAndPauseClassification(t *testing.T) {
+	srv, h, _, _ := setupTestServer(t)
+	srv.allowLoopbackLinks = true
+
+	var mu sync.Mutex
+	var titles []string
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p loomNotifyPayload
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		mu.Lock()
+		titles = append(titles, p.Level+":"+p.Title)
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer mock.Close()
+
+	rec := doReq(t, h, http.MethodPut, "/api/v1/link", map[string]any{
+		"enabled": true, "loom_url": mock.URL, "secret": "test-secret-123",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pair save failed: %d", rec.Code)
+	}
+
+	// Draft plan -> Execute fails before any run exists; hook must still notify.
+	plan := storage.PlanRecord{ID: "plan-early", Backend: "p115", LibraryRoot: "0", Status: "draft"}
+	if _, err := srv.exec.Execute(context.Background(), plan, nil); err == nil {
+		t.Fatal("expected PLAN_NOT_APPROVED error")
+	}
+
+	// Pause classification.
+	srv.notifyRunPausedCircuit(storage.RunRecord{ID: "run-c", PlanID: "plan-early"}, "CANARY_FAILED")
+	srv.notifyRunPausedCircuit(storage.RunRecord{ID: "run-s", PlanID: "plan-early"}, "STALE_PRECONDITION_THRESHOLD")
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		mu.Lock()
+		n := len(titles)
+		mu.Unlock()
+		if n >= 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected 3 notifications, got %d (%v)", n, titles)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	joined := strings.Join(titles, ",")
+	for _, want := range []string{"failed:整理执行失败", "warn:整理已暂停（首波校验失败）", "warn:整理已暂停（状态漂移过多）"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing notification %q in %v", want, titles)
+		}
+	}
+}
+
+func TestNotifyViaLoomRefusesRedirect(t *testing.T) {
+	srv, h, _, _ := setupTestServer(t)
+	srv.allowLoopbackLinks = true
+
+	var targetHits int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&targetHits, 1)
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer target.Close()
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/landed", http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	rec := doReq(t, h, http.MethodPut, "/api/v1/link", map[string]any{
+		"enabled": true, "loom_url": redirector.URL, "secret": "test-secret-123",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pair save failed: %d %s", rec.Code, rec.Body.String())
+	}
+	srv.notifyViaLoomAsync(loomNotifyPayload{Event: "x", Level: "done", Title: "不应跟随重定向"})
+	time.Sleep(600 * time.Millisecond)
+	if n := atomic.LoadInt32(&targetHits); n != 0 {
+		t.Fatalf("redirect was followed %d times (secret leak risk)", n)
 	}
 }
 

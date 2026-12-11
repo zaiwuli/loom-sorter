@@ -145,9 +145,17 @@ function onSSEEvent(evName) {
 // only then show an explicit missing state — never silently dump the full
 // list. The URL param is stripped only after resolution so a refresh during
 // sync does not lose the target.
-const focusedTaskId = ref('')
-const focusedResolving = ref(false)
+const initialSortTaskId = (() => {
+  try {
+    return new URLSearchParams(window.location.search).get('sort_task') || ''
+  } catch {
+    return ''
+  }
+})()
+const focusedTaskId = ref(initialSortTaskId)
+const focusedResolving = ref(!!initialSortTaskId)
 const focusedMissing = ref(false)
+const focusedSyncError = ref('')
 const focusedOpenedFor = ref('')
 
 const focusedTask = computed(() =>
@@ -170,6 +178,7 @@ function stripSortTaskParam() {
 function clearFocused() {
   focusedTaskId.value = ''
   focusedMissing.value = false
+  focusedSyncError.value = ''
   focusedOpenedFor.value = ''
   stripSortTaskParam()
 }
@@ -178,23 +187,33 @@ async function resolveFocusedTask(forceSync) {
   if (!focusedTaskId.value) return
   focusedResolving.value = true
   focusedMissing.value = false
+  focusedSyncError.value = ''
   try {
     let found = findFocusedTask()
+    let syncErrMsg = ''
     if (!found || forceSync) {
       try {
         await api('/api/v1/loom-bridge/sync', { method: 'POST' })
         emit('reload-overview')
         await loadTasks()
         found = findFocusedTask()
-      } catch {}
+      } catch (e) {
+        syncErrMsg = e?.message || String(e)
+      }
     }
     if (found) {
-      const key = String(found.id)
-      if (focusedOpenedFor.value !== key) {
-        focusedOpenedFor.value = key
-        emit('organize-task', found)
+      // Only auto-open tasks that can actually be organized right now;
+      // others stay on the focused card with the reason shown.
+      if (found.can_sort && found.status === 'done') {
+        const key = String(found.id)
+        if (focusedOpenedFor.value !== key) {
+          focusedOpenedFor.value = key
+          emit('organize-task', found)
+        }
+        stripSortTaskParam()
       }
-      stripSortTaskParam()
+    } else if (syncErrMsg) {
+      focusedSyncError.value = syncErrMsg
     } else {
       focusedMissing.value = true
     }
@@ -218,7 +237,7 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="max-w-6xl mx-auto space-y-4">
+  <div class="space-y-4">
     <!-- Single-task focus (deep link ?sort_task=<id> from Loom) -->
     <section v-if="focusedTaskId" class="loom-panel rounded-xl overflow-hidden">
       <div class="px-4 py-3 border-b border-subtle flex items-center justify-between gap-2.5 flex-wrap">
@@ -232,6 +251,14 @@ onMounted(async () => {
           <PluginIcon icon="refresh" class="w-4 h-4 animate-spin" />
           <span>正在从云锦同步任务 #{{ focusedTaskId }}…</span>
         </div>
+        <template v-else-if="focusedSyncError">
+          <div class="text-sm text-ink">同步任务 #{{ focusedTaskId }} 失败</div>
+          <p class="text-xs text-ink-muted">与云锦同步时出错（网络不可达或联动鉴权失败）：{{ focusedSyncError }}。请检查联动状态后重试。</p>
+          <div class="flex items-center gap-2 flex-wrap">
+            <button type="button" class="h-8 px-3 rounded-lg bg-accent text-accent-fg text-xs font-semibold cursor-pointer" @click="resolveFocusedTask(true)">重新同步</button>
+            <button type="button" class="h-8 px-3 rounded-lg border border-subtle bg-surface hover:border-strong text-xs font-medium text-ink-secondary cursor-pointer" @click="clearFocused">查看全部任务</button>
+          </div>
+        </template>
         <template v-else-if="focusedMissing">
           <div class="text-sm text-ink">未找到任务 #{{ focusedTaskId }}</div>
           <p class="text-xs text-ink-muted">该任务尚未同步到整理工具，或在云锦中已失效/被清理。请确认云锦中该任务仍存在后重试同步。</p>
@@ -241,13 +268,16 @@ onMounted(async () => {
           </div>
         </template>
         <template v-else-if="focusedTask">
+          <div v-if="!(focusedTask.can_sort && focusedTask.status === 'done')" class="text-xs text-amber-700 dark:text-amber-300">
+            该任务当前不可直接整理（状态：{{ statusLabel(focusedTask.status) }}<span v-if="!focusedTask.can_sort"> · 未就绪</span>），可查看详情或等待任务完成后再试。
+          </div>
           <div class="text-base font-semibold text-ink break-all">{{ focusedTask.title }}</div>
           <div class="text-xs text-ink-muted space-y-1">
             <div>类型：{{ focusedTask.kind === 'extract' ? '解压' : focusedTask.kind === 'handoff' ? '交接清单' : '离线' }} · 存储：{{ storageLabel(focusedTask) }} · 状态：{{ statusLabel(focusedTask.status) }}</div>
             <div v-if="focusedTask.resolved_label || focusedTask.detail" class="break-all">{{ focusedTask.resolved_label || focusedTask.detail }}</div>
           </div>
           <div class="flex items-center gap-2 flex-wrap">
-            <button type="button" class="h-8 px-3 rounded-lg bg-accent text-accent-fg text-xs font-semibold cursor-pointer" @click="emit('organize-task', focusedTask)">开始整理</button>
+            <button v-if="focusedTask.can_sort && focusedTask.status === 'done'" type="button" class="h-8 px-3 rounded-lg bg-accent text-accent-fg text-xs font-semibold cursor-pointer" @click="emit('organize-task', focusedTask)">开始整理</button>
             <button type="button" class="h-8 px-3 rounded-lg border border-subtle bg-surface hover:border-strong text-xs font-medium text-ink-secondary cursor-pointer" @click="clearFocused">查看全部任务</button>
           </div>
         </template>
@@ -356,7 +386,7 @@ onMounted(async () => {
             </div>
 
             <div class="hidden md:block">
-              <span class="px-2 py-0.5 rounded-md text-[11px] font-medium" :class="t.resolved_backend === 'local' ? 'bg-indigo-500/10 text-indigo-600 dark:text-indigo-300' : 'bg-sky-500/10 text-sky-700 dark:text-sky-300'">
+              <span class="px-2 py-0.5 rounded-md text-[11px] font-medium" :class="t.resolved_backend === 'local' ? 'bg-violet-500/10 text-violet-700 dark:text-violet-300' : 'bg-accent/10 text-accent'">
                 {{ storageLabel(t) }}
               </span>
             </div>

@@ -57,13 +57,24 @@ func NewCloud115Backend(loomURL, secret string) *Cloud115Backend {
 	return &Cloud115Backend{
 		BaseURL:     strings.TrimRight(strings.TrimSpace(loomURL), "/"),
 		Secret:      secret,
-		HTTPClient:  &http.Client{},
+		HTTPClient: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}},
 		DirCacheTTL: defaultDirCacheTTL,
 		dirCache:    make(map[string]cachedDirListing),
 	}
 }
 
 func (c *Cloud115Backend) Kind() string { return "p115" }
+
+// invalidateOnUncertain drops cached listings for the given CIDs when a
+// write failed uncertainly (it may have been applied remotely).
+func (c *Cloud115Backend) invalidateOnUncertain(err error, cids ...string) {
+	var aErr *AdapterError
+	if errors.As(err, &aErr) && aErr.Uncertain {
+		c.InvalidateDirCache(cids...)
+	}
+}
 
 func (c *Cloud115Backend) cacheTTL() time.Duration {
 	if c.DirCacheTTL > 0 {
@@ -237,6 +248,12 @@ func isDefiniteRejectionCode(code string) bool {
 		"INVALID_RENAME_REQUEST", "INVALID_DELETE_REQUEST", "INVALID_OFFSET":
 		return true
 	}
+	// INVALID_REMOTE_RESPONSE (legacy Loom) and REMOTE_RESPONSE_INVALID
+	// (current Loom) describe possibly-applied writes whose response could
+	// not be parsed — their Uncertain=true must be preserved verbatim.
+	if code == "INVALID_REMOTE_RESPONSE" || code == "REMOTE_RESPONSE_INVALID" {
+		return false
+	}
 	return strings.HasPrefix(code, "INVALID_")
 }
 
@@ -378,6 +395,7 @@ func (c *Cloud115Backend) EnsureDir(ctx context.Context, rootRef storage.Backend
 			"priority":   linkP115PriorityTask,
 		}, true, 120*time.Second)
 		if err != nil {
+			c.invalidateOnUncertain(err, parentBefore)
 			return storage.BackendRef{}, err
 		}
 		var resp struct {
@@ -409,6 +427,7 @@ func (c *Cloud115Backend) MoveRename(ctx context.Context, src storage.BackendRef
 			"target_cid": dstCID,
 			"priority":   linkP115PriorityTask,
 		}, true, 60*time.Second); err != nil {
+			c.invalidateOnUncertain(err, src.ParentCID, dstCID)
 			return OpResult{}, err
 		}
 		moved = true
@@ -420,6 +439,7 @@ func (c *Cloud115Backend) MoveRename(ctx context.Context, src storage.BackendRef
 			"renames":    map[string]string{src.FID: dstName},
 			"priority":   linkP115PriorityTask,
 		}, true, 60*time.Second); err != nil {
+			c.invalidateOnUncertain(err, dstCID)
 			if moved {
 				// The file moved but kept its old name: invalidate both parent
 				// caches first (no stale reads of the moved file), then surface
@@ -486,6 +506,7 @@ func (c *Cloud115Backend) DeleteEmptyDir(ctx context.Context, ref storage.Backen
 		"fids":       []string{ref.FID},
 		"priority":   linkP115PriorityBackground,
 	}, true, 60*time.Second); err != nil {
+		c.invalidateOnUncertain(err, ref.ParentCID, ref.FID)
 		return err
 	}
 	c.InvalidateDirCache(ref.ParentCID, ref.FID)
@@ -501,6 +522,7 @@ func (c *Cloud115Backend) Purge(ctx context.Context, ref storage.BackendRef) err
 		"fids":       []string{ref.FID},
 		"priority":   linkP115PriorityTask,
 	}, true, 60*time.Second); err != nil {
+		c.invalidateOnUncertain(err, ref.ParentCID, ref.FID)
 		return err
 	}
 	c.InvalidateDirCache(ref.ParentCID, ref.FID)

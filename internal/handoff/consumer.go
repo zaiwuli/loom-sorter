@@ -106,7 +106,9 @@ type Consumer struct {
 func NewConsumer(store *storage.Store, getCfg func() Config) *Consumer {
 	return &Consumer{
 		Store:      store,
-		HTTPClient: &http.Client{Timeout: 10 * time.Second},
+		HTTPClient: &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}},
 		GetConfig:  getCfg,
 	}
 }

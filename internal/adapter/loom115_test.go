@@ -181,6 +181,33 @@ func TestLoom115ErrorMappingAndUncertainWrite(t *testing.T) {
 	}
 }
 
+// TestLoom115InvalidRemoteResponseStaysUncertain pins the cross-repo code
+// contract: INVALID_REMOTE_RESPONSE (legacy Loom) and REMOTE_RESPONSE_INVALID
+// (current Loom) describe possibly-applied writes and must NOT be downgraded
+// to certain by the INVALID_ prefixdefinite-rejection rule.
+func TestLoom115InvalidRemoteResponseStaysUncertain(t *testing.T) {
+	for _, code := range []string{"INVALID_REMOTE_RESPONSE", "REMOTE_RESPONSE_INVALID"} {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadGateway)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": map[string]any{
+				"code": code, "uncertain": true, "message": "bad response",
+			}})
+		}))
+		be := NewCloud115Backend(ts.URL, "sekrit")
+		_, err := be.MoveRename(context.Background(),
+			storage.BackendRef{FID: "f1", ParentCID: "100"},
+			storage.BackendRef{FID: "200"}, "")
+		ts.Close()
+		var aErr *AdapterError
+		if !errors.As(err, &aErr) {
+			t.Fatalf("%s: expected AdapterError, got %T %+v", code, err, err)
+		}
+		if aErr.Code != code || !aErr.Uncertain {
+			t.Fatalf("%s: Uncertain must be preserved, got %+v", code, aErr)
+		}
+	}
+}
+
 func TestLoom115EnsureDirSegments(t *testing.T) {
 	mock := &mockLoom115{}
 	ts := httptest.NewServer(mock.handler())

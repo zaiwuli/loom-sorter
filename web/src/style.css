@@ -13,8 +13,10 @@
     --text-primary: 15 23 42;
     --text-secondary: 71 85 105;
     --text-muted: 100 116 139;
-    --accent: 37 99 235;
-    --accent-hover: 29 78 216;
+    /* Sorter identity: teal accent, distinct from Loom's blue accent. */
+    --accent: 13 148 136;
+    --accent-hover: 15 118 110;
+    --accent-active: 17 94 89;
     --accent-fg: 255 255 255;
     --border-subtle: #e2e8f0;
     --border-strong: #cbd5e1;
@@ -30,9 +32,10 @@
     --text-primary: 248 250 252;
     --text-secondary: 203 213 225;
     --text-muted: 148 163 184;
-    --accent: 59 130 246;
-    --accent-hover: 96 165 250;
-    --accent-fg: 255 255 255;
+    --accent: 45 212 191;
+    --accent-hover: 94 234 212;
+    --accent-active: 20 184 166;
+    --accent-fg: 4 47 46;
     --border-subtle: #1f2937;
     --border-strong: #334155;
     --overlay-shadow: 0 16px 40px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.3);
@@ -184,5 +187,9 @@
   select,
   textarea {
     font-size: 16px !important;
+  }
+  input:not([type="checkbox"]):not([type="radio"]).h-8,
+  select.h-8 {
+    height: 2.375rem;
   }
 }

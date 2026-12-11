@@ -236,7 +236,18 @@ func (e *Executor) RecoverInterruptedRuns(ctx context.Context, backends map[stri
 // Execute runs an already-approved Plan synchronously (callers may launch in a goroutine).
 func (e *Executor) Execute(ctx context.Context, plan storage.PlanRecord, be adapter.Backend) (storage.RunRecord, error) {
 	run, err := e.executeInternal(ctx, plan, be)
-	if e.OnRunFinished != nil && run.ID != "" {
+	if e.OnRunFinished != nil {
+		if run.ID == "" && err != nil {
+			// Pre-run failures (not approved / blocking conflicts / root busy)
+			// must not be silent: synthesize a failed record for the hook so
+			// operators still get notified through Loom.
+			run = storage.RunRecord{
+				PlanID:      plan.ID,
+				Backend:     plan.Backend,
+				Status:      "failed",
+				PauseReason: err.Error(),
+			}
+		}
 		e.OnRunFinished(run, plan)
 	}
 	return run, err
@@ -299,10 +310,12 @@ func (e *Executor) executeInternal(ctx context.Context, plan storage.PlanRecord,
 	currentWave := 0
 	waveOps := 0
 	waveStale := 0
-	// fatalAcknowledged records that the user explicitly resumed after a
-	// fatal-risk pause; the canary gate must not immediately re-pause for
-	// the same failure the user just acknowledged.
-	fatalAcknowledged := false
+	// canaryAckFailed records how many wave-1 failures the user had already
+	// acknowledged by resuming after a fatal-risk pause. The canary gate
+	// only re-pauses for failures BEYOND that count, so acknowledging a
+	// fatal risk error does not permanently disable canary protection for
+	// later non-fatal failures in the same wave.
+	canaryAckFailed := 0
 
 	for _, op := range plan.Operations {
 		if cs.IsAborted() || ctx.Err() != nil {
@@ -318,20 +331,24 @@ func (e *Executor) executeInternal(ctx context.Context, plan storage.PlanRecord,
 		if op.Wave != currentWave {
 			// Finish Canary check after Wave 1
 			if currentWave == 1 {
-				run.CanaryResult.Passed = run.CanaryResult.Failed == 0 || fatalAcknowledged
+				run.CanaryResult.Passed = run.CanaryResult.Failed == 0 || run.CanaryResult.Failed <= canaryAckFailed
 				if !run.CanaryResult.Passed {
 					run.Status = "paused"
 					run.PauseReason = "CANARY_FAILED"
 					run.CanaryResult.Reason = fmt.Sprintf("canary wave failed %d/%d ops", run.CanaryResult.Failed, run.CanaryResult.Total)
+					cs.Pause()
 					_ = e.Store.SaveRun(run)
 					e.publish("run.paused", run)
-					cs.Pause()
+					if e.OnRunPaused != nil {
+						e.OnRunPaused(run, run.PauseReason)
+					}
 					if cs.WaitIfPausedCtx(ctx) {
 						run.Status = "aborted"
 						break
 					}
 					run.Status = "running"
 					run.PauseReason = ""
+					canaryAckFailed = run.CanaryResult.Failed
 				}
 			}
 			// Inter-wave sleep on 115 / CD2 cloud backends (S-SAF-11)
@@ -350,12 +367,12 @@ func (e *Executor) executeInternal(ctx context.Context, plan storage.PlanRecord,
 				if open, reopenAt := e.LoomChecker.IsLoomCircuitOpen(ctx); open {
 					run.Status = "paused"
 					run.PauseReason = "LOOM_CIRCUIT_OPEN:" + reopenAt
+					cs.Pause()
 					_ = e.Store.SaveRun(run)
 					e.publish("run.paused", run)
 					if e.OnRunPaused != nil {
 						e.OnRunPaused(run, run.PauseReason)
 					}
-					cs.Pause()
 					if cs.WaitIfPausedCtx(ctx) {
 						run.Status = "aborted"
 						break
@@ -469,19 +486,19 @@ func (e *Executor) executeInternal(ctx context.Context, plan storage.PlanRecord,
 				} else {
 					run.PauseReason = "P115_RISK_STOPPED"
 				}
+				cs.Pause()
 				_ = e.Store.SaveRun(run)
 				e.publish("run.paused", run)
 				if e.OnRunPaused != nil {
 					e.OnRunPaused(run, run.PauseReason)
 				}
-				cs.Pause()
 				if cs.WaitIfPausedCtx(ctx) {
 					run.Status = "aborted"
 					stopAfterSwitch = true
 				} else {
 					run.Status = "running"
 					run.PauseReason = ""
-					fatalAcknowledged = true
+					canaryAckFailed = run.CanaryResult.Failed
 				}
 			}
 		}
@@ -490,30 +507,37 @@ func (e *Executor) executeInternal(ctx context.Context, plan storage.PlanRecord,
 		}
 
 		// S-SAF-10: Canary immediate pause on first failure (unless the user
-		// already acknowledged this exact failure via a fatal-risk resume).
-		if currentWave == 1 && run.CanaryResult.Failed > 0 && !fatalAcknowledged {
+		// already acknowledged exactly these failures via a fatal-risk resume).
+		if currentWave == 1 && run.CanaryResult.Failed > canaryAckFailed {
 			run.Status = "paused"
 			run.PauseReason = "CANARY_FAILED"
 			run.CanaryResult.Passed = false
 			run.CanaryResult.Reason = fmt.Sprintf("canary failed at seq %d", effOp.Seq)
+			cs.Pause()
 			_ = e.Store.SaveRun(run)
 			e.publish("run.paused", run)
-			cs.Pause()
+			if e.OnRunPaused != nil {
+				e.OnRunPaused(run, run.PauseReason)
+			}
 			if cs.WaitIfPausedCtx(ctx) {
 				run.Status = "aborted"
 				break
 			}
 			run.Status = "running"
 			run.PauseReason = ""
+			canaryAckFailed = run.CanaryResult.Failed
 		}
 
 		// S-SAF-13: Auto-pause if STALE_PRECONDITION ratio >= 5% in wave (min sample 10 ops)
 		if waveOps >= 10 && float64(waveStale)/float64(waveOps) >= 0.05 {
 			run.Status = "paused"
 			run.PauseReason = "STALE_PRECONDITION_THRESHOLD"
+			cs.Pause()
 			_ = e.Store.SaveRun(run)
 			e.publish("run.paused", run)
-			cs.Pause()
+			if e.OnRunPaused != nil {
+				e.OnRunPaused(run, run.PauseReason)
+			}
 			if cs.WaitIfPausedCtx(ctx) {
 				run.Status = "aborted"
 				break

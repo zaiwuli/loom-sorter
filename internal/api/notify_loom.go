@@ -68,7 +68,7 @@ func (s *Server) notifyViaLoomAsync(p loomNotifyPayload) {
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-Link-Secret", secret)
-		resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+		resp, err := noRedirectClient(5 * time.Second).Do(req)
 		if err != nil {
 			s.logEvent("warn", "notify", fmt.Sprintf("经云锦发送通知失败（%s）：%v", p.Title, err))
 			return
@@ -84,7 +84,9 @@ func (s *Server) notifyViaLoomAsync(p loomNotifyPayload) {
 // notifyRunFinished is the executor completion hook: reports run outcomes
 // (all executions: manual, workbench, auto_safe, rollback) through Loom.
 func (s *Server) notifyRunFinished(run storage.RunRecord, plan storage.PlanRecord) {
-	if run.ID == "" {
+	// auto_safe executions are notified by the reconcile layer instead,
+	// which knows the originating Loom task ID and archive name.
+	if plan.ApprovedBy == "loom_link_auto_safe" {
 		return
 	}
 	statsField := loomNotifyField{
@@ -93,8 +95,13 @@ func (s *Server) notifyRunFinished(run storage.RunRecord, plan storage.PlanRecor
 	}
 	fields := []loomNotifyField{
 		{Label: "计划ID", Value: plan.ID, Code: true},
-		{Label: "运行ID", Value: run.ID, Code: true},
 		statsField,
+	}
+	if run.ID != "" {
+		fields = append(fields, loomNotifyField{Label: "运行ID", Value: run.ID, Code: true})
+	}
+	if plan.LibraryRoot != "" {
+		fields = append(fields, loomNotifyField{Label: "目标目录", Value: plan.LibraryRoot, Code: true})
 	}
 	kindLabel := "整理"
 	if plan.Kind == "rollback" {
@@ -127,12 +134,22 @@ func (s *Server) notifyRunFinished(run storage.RunRecord, plan storage.PlanRecor
 	})
 }
 
-// notifyRunPausedCircuit is the executor pause hook for risk-control pauses.
+// notifyRunPausedCircuit is the executor pause hook for run pauses
+// (risk-control circuit, canary failure, stale-precondition threshold).
 func (s *Server) notifyRunPausedCircuit(run storage.RunRecord, reason string) {
+	title := "整理已暂停"
+	switch {
+	case strings.HasPrefix(reason, "LOOM_CIRCUIT_OPEN"), strings.HasPrefix(reason, "P115_RISK_STOPPED"):
+		title = "整理已暂停（风控熔断）"
+	case strings.HasPrefix(reason, "CANARY_FAILED"):
+		title = "整理已暂停（首波校验失败）"
+	case strings.HasPrefix(reason, "STALE_PRECONDITION_THRESHOLD"):
+		title = "整理已暂停（状态漂移过多）"
+	}
 	s.notifyViaLoomAsync(loomNotifyPayload{
-		Event: "run_paused_circuit",
+		Event: "run_paused",
 		Level: "warn",
-		Title: "整理已暂停（风控熔断）",
+		Title: title,
 		Fields: []loomNotifyField{
 			{Label: "计划ID", Value: run.PlanID, Code: true},
 			{Label: "运行ID", Value: run.ID, Code: true},

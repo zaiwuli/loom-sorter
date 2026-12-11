@@ -185,11 +185,13 @@ async function loadTokens() {
 }
 
 async function saveNotifyToggle(v) {
+  const prev = settings.value.app.notify_via_loom !== false
   settings.value.app.notify_via_loom = !!v
   try {
     await api('/api/v1/settings', { method: 'PUT', body: { app: { notify_via_loom: !!v } } })
     emit('toast', v ? '已开启经云锦发送整理通知' : '已关闭经云锦发送整理通知')
   } catch (e) {
+    settings.value.app.notify_via_loom = prev
     emit('toast', e.message, 'error')
   }
 }

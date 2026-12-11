@@ -171,7 +171,7 @@ onMounted(loadAll)
 </script>
 
 <template>
-  <div class="max-w-6xl mx-auto space-y-4">
+  <div class="space-y-4">
     <!-- 4 Sub-tabs Header -->
     <div class="flex items-center justify-between gap-2 flex-wrap">
       <div class="inline-flex p-0.5 rounded-lg bg-subtle border border-subtle text-xs">

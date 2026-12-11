@@ -10,7 +10,7 @@ const props = defineProps({
 })
 
 const COLOR_THEMES = {
-  blue: 'from-blue-500 to-blue-600 text-white ring-white/25 shadow-sm shadow-blue-500/25',
+  blue: 'from-teal-500 to-teal-600 text-white ring-white/25 shadow-sm shadow-teal-500/25',
   indigo: 'from-indigo-500 to-indigo-600 text-white ring-white/25 shadow-sm shadow-indigo-500/25',
   violet: 'from-violet-500 to-purple-600 text-white ring-white/25 shadow-sm shadow-violet-500/25',
   purple: 'from-purple-500 to-fuchsia-600 text-white ring-white/25 shadow-sm shadow-purple-500/25',
@@ -20,7 +20,7 @@ const COLOR_THEMES = {
   amber: 'from-amber-400 to-orange-500 text-white ring-white/25 shadow-sm shadow-amber-500/25',
   teal: 'from-teal-400 to-emerald-600 text-white ring-white/25 shadow-sm shadow-teal-500/25',
   cyan: 'from-cyan-400 to-sky-600 text-white ring-white/25 shadow-sm shadow-cyan-500/25',
-  sky: 'from-sky-400 to-blue-600 text-white ring-white/25 shadow-sm shadow-sky-500/25',
+  sky: 'from-sky-400 to-sky-600 text-white ring-white/25 shadow-sm shadow-sky-500/25',
   slate: 'from-slate-500 to-slate-700 text-white ring-white/20 shadow-sm shadow-slate-500/20',
   steel: 'from-slate-600 to-indigo-700 text-white ring-white/20 shadow-sm shadow-indigo-900/25'
 }

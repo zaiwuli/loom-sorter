@@ -3,6 +3,7 @@ package rollback
 import (
 	"context"
 	"fmt"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -284,34 +285,79 @@ func BuildPurgePlan(backend, libraryRoot, trashRunID string) (storage.PlanRecord
 	}, nil
 }
 
+func isValidCID(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// joinRemotePath joins with forward slashes for cd2 (a remote POSIX fs);
+// local paths use the OS separator.
+func joinRemotePath(backend, parent, name string) string {
+	if backend == "cd2" {
+		return path.Join(parent, name)
+	}
+	return filepath.Join(parent, name)
+}
+
 // probeUncertainActual live-probes the destination of an uncertain-failed
 // journal entry. It returns the synthesized Actual only when the object is
-// confirmed present at the destination.
+// confirmed present at the destination. For partially-applied two-step
+// move+rename (MOVE_RENAME_PARTIAL), the object sits at the destination
+// parent under its OLD name — that still counts as applied (the inverse
+// op moves it back), except for in-place renames where "found with the old
+// name" proves the rename never happened.
 func probeUncertainActual(ctx context.Context, be adapter.Backend, backend string, ent storage.JournalEntry) (storage.JournalRef, bool) {
 	switch ent.Op {
 	case "move", "rename", "move_rename", "merge_into", "trash", "quarantine":
 		if backend == "p115" {
 			fid := strings.TrimPrefix(ent.Src.Ref, "fid:")
 			parentCID := strings.TrimPrefix(ent.Dst.Parent, "fid:")
-			if fid == "" || parentCID == "" {
+			if fid == "" || !isValidCID(parentCID) {
 				return storage.JournalRef{}, false
 			}
 			st, ok, err := be.Stat(ctx, storage.BackendRef{FID: fid, ParentCID: parentCID})
 			if err != nil || !ok {
 				return storage.JournalRef{}, false
 			}
+			srcParentCID := strings.TrimPrefix(ent.Src.Parent, "fid:")
+			inPlaceRename := parentCID == srcParentCID && ent.Dst.Name != "" && ent.Dst.Name != ent.Src.Name
+			if inPlaceRename && st.Name != ent.Dst.Name {
+				// Still carries the old name: the rename never took effect.
+				return storage.JournalRef{}, false
+			}
 			return storage.JournalRef{Ref: "fid:" + fid, Parent: "fid:" + parentCID, Name: st.Name}, true
 		}
-		probePath := filepath.Join(ent.Dst.Parent, ent.Dst.Name)
-		st, ok, err := be.Stat(ctx, storage.BackendRef{Path: probePath, ParentCID: ent.Dst.Parent})
-		if err != nil || !ok {
-			return storage.JournalRef{}, false
+		// local / cd2: probe destination parent for new name first, then old
+		// name (partial move). In-place renames require new-name present.
+		dstPath := joinRemotePath(backend, ent.Dst.Parent, ent.Dst.Name)
+		stDst, okDst, errDst := be.Stat(ctx, storage.BackendRef{Path: dstPath, ParentCID: ent.Dst.Parent})
+		srcPath := joinRemotePath(backend, ent.Dst.Parent, ent.Src.Name)
+		stSrc, okSrc, errSrc := be.Stat(ctx, storage.BackendRef{Path: srcPath, ParentCID: ent.Dst.Parent})
+		inPlace := ent.Dst.Parent == ent.Src.Parent && ent.Dst.Name != ent.Src.Name
+		if okDst && errDst == nil && stDst.Name == ent.Dst.Name {
+			if inPlace && okSrc && errSrc == nil && ent.Src.Name != ent.Dst.Name {
+				// Both names present in-place: ambiguous (could be a
+				// pre-existing sibling file) — stay conservative.
+				return storage.JournalRef{}, false
+			}
+			return storage.JournalRef{Ref: dstPath, Parent: ent.Dst.Parent, Name: stDst.Name}, true
 		}
-		return storage.JournalRef{Ref: probePath, Parent: ent.Dst.Parent, Name: st.Name}, true
+		if !inPlace && okSrc && errSrc == nil {
+			// Moved but not renamed (MOVE_RENAME_PARTIAL landed under old name).
+			return storage.JournalRef{Ref: srcPath, Parent: ent.Dst.Parent, Name: stSrc.Name}, true
+		}
+		return storage.JournalRef{}, false
 	case "mkdir":
 		if backend == "p115" {
 			parentCID := strings.TrimPrefix(ent.Dst.Parent, "fid:")
-			if parentCID == "" {
+			if !isValidCID(parentCID) {
 				return storage.JournalRef{}, false
 			}
 			entries, err := be.ListDir(ctx, storage.BackendRef{FID: parentCID})
@@ -325,7 +371,7 @@ func probeUncertainActual(ctx context.Context, be adapter.Backend, backend strin
 			}
 			return storage.JournalRef{}, false
 		}
-		probePath := filepath.Join(ent.Dst.Parent, ent.Dst.Name)
+		probePath := joinRemotePath(backend, ent.Dst.Parent, ent.Dst.Name)
 		st, ok, err := be.Stat(ctx, storage.BackendRef{Path: probePath, ParentCID: ent.Dst.Parent})
 		if err != nil || !ok || st.Kind != "dir" {
 			return storage.JournalRef{}, false
