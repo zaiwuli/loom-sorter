@@ -91,7 +91,7 @@ func BuildFoldDateDirsPlan(snap storage.Snapshot, libraryRoot string, cfg FoldDa
 			DstParentRef: resolveTargetParentRef(snap.Backend, libraryRoot, targetDir),
 			DstName:      d.Name,
 			Precondition: storage.JournalPre{Exists: true, Mtime: d.Mtime},
-			Inverse:      storage.JournalRef{Ref: refString(d.BackendRef), Parent: d.BackendRef.ParentCID, Name: d.Name},
+			Inverse:      storage.JournalRef{Ref: d.BackendRef.RefString(), Parent: d.BackendRef.ParentCID, Name: d.Name},
 			Reversible:   true,
 			DependsOn:    []int{mkdirSeq[targetDir]},
 			Wave:         1,

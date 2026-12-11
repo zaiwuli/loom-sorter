@@ -334,7 +334,7 @@ func BuildPlan(in BuildInput) BuildResult {
 				Mtime:  m.item.Mtime,
 			},
 			Inverse: storage.JournalRef{
-				Ref:    refString(m.item.BackendRef),
+				Ref:    m.item.BackendRef.RefString(),
 				Parent: m.item.BackendRef.ParentCID,
 				Name:   m.item.Name,
 			},
@@ -373,7 +373,7 @@ func BuildPlan(in BuildInput) BuildResult {
 			SrcRef:       d.BackendRef,
 			DstName:      d.Name,
 			Precondition: storage.JournalPre{Exists: true},
-			Inverse:      storage.JournalRef{Ref: refString(d.BackendRef), Parent: d.BackendRef.ParentCID, Name: d.Name},
+			Inverse:      storage.JournalRef{Ref: d.BackendRef.RefString(), Parent: d.BackendRef.ParentCID, Name: d.Name},
 			Reversible:   true,
 			Destructive:  true,
 			RuleID:       "builtin:empty-dir",
@@ -634,11 +634,4 @@ func cleanRel(p string) string {
 		return ""
 	}
 	return strings.TrimPrefix(p, "/")
-}
-
-func refString(r storage.BackendRef) string {
-	if r.FID != "" {
-		return "fid:" + r.FID
-	}
-	return r.Path
 }
