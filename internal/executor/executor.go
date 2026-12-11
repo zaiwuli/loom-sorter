@@ -192,9 +192,19 @@ func (e *Executor) RecoverInterruptedRuns(ctx context.Context, backends map[stri
 				if r.Backend == "cd2" {
 					dstPath = path.Join(ent.Dst.Parent, ent.Dst.Name)
 				}
-				if _, exists, _ := be.Stat(ctx, storage.BackendRef{Path: dstPath}); exists {
-					resolvedPhase = "applied"
-					actual = &storage.JournalRef{Ref: dstPath, Parent: ent.Dst.Parent, Name: ent.Dst.Name}
+				switch ent.Op {
+				case "move", "rename", "move_rename", "merge_into", "trash", "quarantine":
+					if _, dstExists, dstErr := be.Stat(ctx, storage.BackendRef{Path: dstPath}); dstErr == nil && dstExists && ent.Src.Ref != "" {
+						if _, srcExists, srcErr := be.Stat(ctx, storage.BackendRef{Path: ent.Src.Ref}); srcErr == nil && !srcExists {
+							resolvedPhase = "applied"
+							actual = &storage.JournalRef{Ref: dstPath, Parent: ent.Dst.Parent, Name: ent.Dst.Name}
+						}
+					}
+				case "mkdir":
+					if st, dstExists, dstErr := be.Stat(ctx, storage.BackendRef{Path: dstPath}); dstErr == nil && dstExists && st.Kind == "dir" {
+						resolvedPhase = "applied"
+						actual = &storage.JournalRef{Ref: dstPath, Parent: ent.Dst.Parent, Name: ent.Dst.Name}
+					}
 				}
 			}
 			if resolvedPhase == "failed" {
@@ -406,9 +416,13 @@ func (e *Executor) executeInternal(ctx context.Context, plan storage.PlanRecord,
 		}
 
 		// Execute single operation with precondition verification
-		phase, actual, opErr := e.executeOne(ctx, be, plan.LibraryRoot, effOp, dirRefCache, &emptyProbes)
+		phase, actual, resolvedDstParent, opErr := e.executeOne(ctx, be, plan.LibraryRoot, effOp, dirRefCache, &emptyProbes)
 
 		// WAL Step 2: Record terminal outcome (applied | failed | skipped)
+		terminalDst := intent.Dst
+		if resolvedDstParent != "" {
+			terminalDst.Parent = resolvedDstParent
+		}
 		var jErr *storage.JournalErr
 		if opErr != nil {
 			jErr = &storage.JournalErr{Code: classifyErrCode(opErr), Message: sanitizeErrorMsg(opErr.Error()), Uncertain: journalUncertain(opErr)}
@@ -420,7 +434,7 @@ func (e *Executor) executeInternal(ctx context.Context, plan storage.PlanRecord,
 			Op:         effOp.OpType,
 			Backend:    plan.Backend,
 			Src:        intent.Src,
-			Dst:        intent.Dst,
+			Dst:        terminalDst,
 			Pre:        effOp.Precondition,
 			Actual:     actual,
 			Reversible: effOp.Reversible,
@@ -573,18 +587,23 @@ func (e *Executor) executeInternal(ctx context.Context, plan storage.PlanRecord,
 	return run, nil
 }
 
-func (e *Executor) executeOne(ctx context.Context, be adapter.Backend, libraryRoot string, op storage.PlanOperation, dirCache map[string]storage.BackendRef, emptyProbes *int) (string, *storage.JournalRef, error) {
+func (e *Executor) executeOne(ctx context.Context, be adapter.Backend, libraryRoot string, op storage.PlanOperation, dirCache map[string]storage.BackendRef, emptyProbes *int) (string, *storage.JournalRef, string, error) {
 	switch op.OpType {
 	case "mkdir":
 		rootRef := storage.BackendRef{Path: libraryRoot}
 		parentStr := libraryRoot
+		resolvedParent := ""
 		if be.Kind() == "p115" {
-			rootRef = storage.BackendRef{FID: strings.TrimPrefix(libraryRoot, "cid:")}
+			rootRef = storage.BackendRef{FID: strings.TrimPrefix(strings.TrimPrefix(libraryRoot, "cid:"), "fid:")}
+			if rootRef.FID != "" {
+				resolvedParent = rootRef.RefString()
+			}
 		}
 		if op.RuleID == "rollback" {
 			if be.Kind() == "p115" && op.DstParentRef.FID != "" {
 				rootRef = op.DstParentRef
 				parentStr = op.DstParentRef.RefString()
+				resolvedParent = parentStr
 			} else if be.Kind() != "p115" && op.DstParentRef.Path != "" {
 				rootRef = op.DstParentRef
 				parentStr = op.DstParentRef.Path
@@ -592,50 +611,61 @@ func (e *Executor) executeOne(ctx context.Context, be adapter.Backend, libraryRo
 		}
 		ref, err := be.EnsureDir(ctx, rootRef, op.DstName)
 		if err != nil {
-			return "failed", nil, err
+			return "failed", nil, resolvedParent, err
 		}
 		dirCache[op.DstName] = ref
 		actual := &storage.JournalRef{Ref: ref.RefString(), Parent: parentStr, Name: op.DstName}
-		return "applied", actual, nil
+		return "applied", actual, resolvedParent, nil
 
 	case "move", "rename", "move_rename", "merge_into", "trash", "quarantine":
 		// Verify precondition (exists & size match for files)
 		st, exists, err := be.Stat(ctx, op.SrcRef)
 		if err != nil {
-			return "failed", nil, err
+			return "failed", nil, "", err
 		}
 		if !exists {
-			return "skipped", nil, errors.New("STALE_PRECONDITION: source no longer exists")
+			return "skipped", nil, "", errors.New("STALE_PRECONDITION: source no longer exists")
 		}
 		if st.Kind == "file" && op.Precondition.Size > 0 && st.Size != op.Precondition.Size {
-			return "skipped", nil, fmt.Errorf("STALE_PRECONDITION: size drift %d != %d", st.Size, op.Precondition.Size)
+			return "skipped", nil, "", fmt.Errorf("STALE_PRECONDITION: size drift %d != %d", st.Size, op.Precondition.Size)
 		}
 
 		dstParent := op.DstParentRef
-		if be.Kind() == "p115" && dstParent.FID == "" {
-			if cached, ok := dirCache[dstParent.Path]; ok {
-				dstParent = cached
-			} else if dstParent.Path != "" {
-				rootRef := storage.BackendRef{FID: strings.TrimPrefix(libraryRoot, "cid:")}
-				if ensured, err := be.EnsureDir(ctx, rootRef, dstParent.Path); err == nil {
-					dirCache[dstParent.Path] = ensured
-					dstParent = ensured
+		resolvedParent := ""
+		if be.Kind() == "p115" {
+			if dstParent.FID == "" {
+				rootCID := strings.TrimPrefix(strings.TrimPrefix(libraryRoot, "cid:"), "fid:")
+				if dstParent.Path == "" {
+					if rootCID != "" {
+						dstParent = storage.BackendRef{FID: rootCID}
+					}
+				} else if cached, ok := dirCache[dstParent.Path]; ok {
+					dstParent = cached
 				} else {
-					return "failed", nil, err
+					rootRef := storage.BackendRef{FID: rootCID}
+					if ensured, err := be.EnsureDir(ctx, rootRef, dstParent.Path); err == nil {
+						dirCache[dstParent.Path] = ensured
+						dstParent = ensured
+					} else {
+						return "failed", nil, "", err
+					}
 				}
+			}
+			if dstParent.FID != "" {
+				resolvedParent = dstParent.RefString()
 			}
 		}
 		res, err := be.MoveRename(ctx, op.SrcRef, dstParent, op.DstName)
 		if err != nil {
-			return "failed", nil, err
+			return "failed", nil, resolvedParent, err
 		}
-		return "applied", &res.Actual, nil
+		return "applied", &res.Actual, resolvedParent, nil
 
 	case "rmdir_empty":
 		if be.Kind() == "p115" || be.Kind() == "cd2" {
 			// S-SAF-12: max 20 probes per batch + >= 650ms spacing on 115/CD2
 			if *emptyProbes >= 20 {
-				return "skipped", nil, errors.New("EMPTY_CLEANUP_BATCH_LIMIT_20")
+				return "skipped", nil, "", errors.New("EMPTY_CLEANUP_BATCH_LIMIT_20")
 			}
 			if *emptyProbes > 0 && e.EmptySpacing > 0 {
 				time.Sleep(e.EmptySpacing)
@@ -644,20 +674,20 @@ func (e *Executor) executeOne(ctx context.Context, be adapter.Backend, libraryRo
 		}
 		if err := be.DeleteEmptyDir(ctx, op.SrcRef); err != nil {
 			if strings.Contains(err.Error(), "DIR_NOT_EMPTY") {
-				return "skipped", nil, errors.New("STALE_PRECONDITION: directory not empty")
+				return "skipped", nil, "", errors.New("STALE_PRECONDITION: directory not empty")
 			}
-			return "failed", nil, err
+			return "failed", nil, "", err
 		}
-		return "applied", &storage.JournalRef{Ref: op.SrcRef.RefString(), Name: op.DstName}, nil
+		return "applied", &storage.JournalRef{Ref: op.SrcRef.RefString(), Name: op.DstName}, "", nil
 
 	case "purge":
 		if err := be.Purge(ctx, op.SrcRef); err != nil {
-			return "failed", nil, err
+			return "failed", nil, "", err
 		}
-		return "applied", &storage.JournalRef{Ref: op.SrcRef.RefString(), Name: op.DstName}, nil
+		return "applied", &storage.JournalRef{Ref: op.SrcRef.RefString(), Name: op.DstName}, "", nil
 
 	default:
-		return "failed", nil, fmt.Errorf("UNSUPPORTED_OP_TYPE: %s", op.OpType)
+		return "failed", nil, "", fmt.Errorf("UNSUPPORTED_OP_TYPE: %s", op.OpType)
 	}
 }
 
