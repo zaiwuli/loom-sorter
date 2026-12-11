@@ -137,7 +137,7 @@ func BuildPlan(in BuildInput) BuildResult {
 			if targetRel == "" {
 				targetRel = cleanRel(path.Dir(item.RelPath))
 			}
-			if targetRel == cleanRel(path.Dir(item.RelPath)) {
+			if in.Snapshot.RootRef == in.LibraryRoot && targetRel == cleanRel(path.Dir(item.RelPath)) {
 				if dec.NameAfter == item.Name {
 					continue // noop (S-MAT-03)
 				}

@@ -265,3 +265,27 @@ func TestRollbackInPlaceRenameNotApplied(t *testing.T) {
 		t.Fatalf("rename that never applied must not produce an op, got %+v", plan.Operations)
 	}
 }
+
+func TestRollbackUncertainP115CIDPrefix(t *testing.T) {
+	store, err := storage.Open(t.TempDir(), "test-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ent := storage.JournalEntry{
+		Seq: 1, Op: "move_rename", Reversible: true,
+		Src: storage.JournalRef{Ref: "fid:f1", Parent: "fid:100", Name: "old.zip"},
+		Dst: storage.JournalRef{Parent: "cid:200", Name: "new.zip"},
+	}
+	setupUncertainRunCustom(t, store, "run-cid", "p115", ent)
+	fake := &fakeRollbackBackend{statByFID: map[string]adapter.Entry{
+		"f1": {StableKey: "p115:f1", BackendRef: storage.BackendRef{FID: "f1", ParentCID: "200"}, Name: "old.zip", Kind: "file"},
+	}}
+	plan, err := BuildRollbackPlan(context.Background(), store, fake, "run-cid", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Operations) != 1 || plan.Operations[0].SrcRef.ParentCID != "200" {
+		t.Fatalf("expected 1 rollback op with ParentCID=200, got ops=%+v conflicts=%+v", plan.Operations, plan.Conflicts)
+	}
+}

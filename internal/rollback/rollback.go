@@ -319,7 +319,7 @@ func probeUncertainActual(ctx context.Context, be adapter.Backend, backend strin
 	case "move", "rename", "move_rename", "merge_into", "trash", "quarantine":
 		if backend == "p115" {
 			fid := strings.TrimPrefix(ent.Src.Ref, "fid:")
-			parentCID := strings.TrimPrefix(ent.Dst.Parent, "fid:")
+			parentCID := strings.TrimPrefix(strings.TrimPrefix(ent.Dst.Parent, "fid:"), "cid:")
 			if fid == "" || !isValidCID(parentCID) {
 				return storage.JournalRef{}, false
 			}
@@ -327,7 +327,7 @@ func probeUncertainActual(ctx context.Context, be adapter.Backend, backend strin
 			if err != nil || !ok {
 				return storage.JournalRef{}, false
 			}
-			srcParentCID := strings.TrimPrefix(ent.Src.Parent, "fid:")
+			srcParentCID := strings.TrimPrefix(strings.TrimPrefix(ent.Src.Parent, "fid:"), "cid:")
 			inPlaceRename := parentCID == srcParentCID && ent.Dst.Name != "" && ent.Dst.Name != ent.Src.Name
 			if inPlaceRename && st.Name != ent.Dst.Name {
 				// Still carries the old name: the rename never took effect.
@@ -357,7 +357,7 @@ func probeUncertainActual(ctx context.Context, be adapter.Backend, backend strin
 		return storage.JournalRef{}, false
 	case "mkdir":
 		if backend == "p115" {
-			parentCID := strings.TrimPrefix(ent.Dst.Parent, "fid:")
+			parentCID := strings.TrimPrefix(strings.TrimPrefix(ent.Dst.Parent, "fid:"), "cid:")
 			if !isValidCID(parentCID) {
 				return storage.JournalRef{}, false
 			}
