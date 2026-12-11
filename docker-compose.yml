@@ -14,7 +14,8 @@ services:
       - SORTER_DATA_DIR=/data
       - SORTER_MEDIA_ROOT=/media
       - SORTER_WORK_DIR=/work
-      - SORTER_HANDOFF_DIR=/work/.loom-handoff
+      # Optional: override handoff dir (auto-discovers /work/.loom-handoff or /data/handoff when unset)
+      # - SORTER_HANDOFF_DIR=/work/.loom-handoff
       # Optional: cross-host or circuit coordination with Loom v2
       # - SORTER_LOOM_URL=http://loom:5656
       # - SORTER_LOOM_TOKEN=
@@ -26,5 +27,5 @@ services:
       - ./data:/data
       # Share the same /media volume as Loom (or mount your NAS media library directly)
       - /path/to/media:/media
-      # Optional read-only mount of Loom's handoff directory for same-host consumption
-      - /path/to/loom-work/.loom-handoff:/work/.loom-handoff:ro
+      # Optional read-only mount of Loom's handoff directory when Loom uses /work
+      # - /path/to/loom-work/.loom-handoff:/work/.loom-handoff:ro

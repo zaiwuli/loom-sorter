@@ -184,16 +184,17 @@ func (s *Server) handleTestCD2(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	sameHost := strings.TrimSpace(body.Address) == "" || strings.EqualFold(addr, strings.TrimSpace(saved.Address))
 	user := strings.TrimSpace(body.Username)
-	if user == "" && body.Address == "" {
+	if user == "" && sameHost {
 		user = saved.Username
 	}
 	pass := body.Password
-	if pass == "" && saved.PasswordSealed != "" {
+	if pass == "" && sameHost && saved.PasswordSealed != "" {
 		pass, _ = s.store.Unseal(saved.PasswordSealed)
 	}
 	tok := strings.TrimSpace(body.APIToken)
-	if tok == "" && saved.APITokenSealed != "" && body.Password == "" {
+	if tok == "" && sameHost && saved.APITokenSealed != "" && body.Password == "" {
 		tok, _ = s.store.Unseal(saved.APITokenSealed)
 	}
 	rootPath := strings.TrimSpace(body.RootPath)
@@ -358,7 +359,7 @@ func (s *Server) resolveLoomTaskCD2Static(t loombridge.LoomTask, br loombridge.S
 				return cd2St.LoomExtractPath, true
 			}
 			if guessed := guessLoomCD2Subdir(cd2St.P115MountPrefix, br.CloudRootName, br.ExtractOutputName); guessed != "" {
-				return guessed, true
+				return guessed, false
 			}
 		}
 		if cid == br.OfflineCID {
@@ -366,11 +367,11 @@ func (s *Server) resolveLoomTaskCD2Static(t loombridge.LoomTask, br loombridge.S
 				return cd2St.LoomOfflinePath, true
 			}
 			if guessed := guessLoomCD2Subdir(cd2St.P115MountPrefix, br.CloudRootName, br.OfflineName); guessed != "" {
-				return guessed, true
+				return guessed, false
 			}
 		}
 		if cid == br.CloudRootCID && br.CloudRootName != "" {
-			return adapter.CleanCD2Path(path.Join(cd2St.P115MountPrefix, br.CloudRootName)), true
+			return adapter.CleanCD2Path(path.Join(cd2St.P115MountPrefix, br.CloudRootName)), false
 		}
 	}
 	if t.Kind == "extract" {
@@ -520,16 +521,17 @@ func (s *Server) handleResolveLoomTaskCD2(w http.ResponseWriter, r *http.Request
 					continue
 				}
 				eNorm := strings.ToLower(strings.TrimSpace(e.Name))
-				if eNorm == titleNorm || strings.Contains(eNorm, titleNorm) || strings.Contains(titleNorm, eNorm) {
+				if eNorm == titleNorm || (len(eNorm) >= 4 && len(titleNorm) >= 4 && (strings.Contains(eNorm, titleNorm) || strings.Contains(titleNorm, eNorm))) {
 					return e, true
 				}
 			}
 			return adapter.Entry{}, false
 		}
+		cacheableCID := strings.TrimSpace(task.TargetCID) != "" && strings.TrimSpace(task.TargetCID) != "0" && cid != br.ExtractOutputCID && cid != br.OfflineCID && cid != br.CloudRootCID
 		// First check CD2 cache (0 upstream 115 calls); if brand-new Loom extract isn't cached yet, refresh just this 1 parent folder once.
 		if entries, err := cd2BE.ListDir(r.Context(), storage.BackendRef{Path: baseDir}); err == nil {
 			if e, ok := matchEntry(entries); ok {
-				if cid != "" && cid != "0" {
+				if cacheableCID {
 					s.saveCIDPathCacheEntry(cid, e.BackendRef.Path)
 				}
 				writeJSON(w, http.StatusOK, map[string]any{
@@ -543,7 +545,7 @@ func (s *Server) handleResolveLoomTaskCD2(w http.ResponseWriter, r *http.Request
 		}
 		if entries, err := cd2BE.ListDirWithOptions(r.Context(), storage.BackendRef{Path: baseDir}, true); err == nil {
 			if e, ok := matchEntry(entries); ok {
-				if cid != "" && cid != "0" {
+				if cacheableCID {
 					s.saveCIDPathCacheEntry(cid, e.BackendRef.Path)
 				}
 				writeJSON(w, http.StatusOK, map[string]any{
