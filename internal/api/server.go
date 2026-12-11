@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"io/fs"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zaiwuli/loom-sorter/internal/adapter"
@@ -36,6 +38,9 @@ type AppSettings struct {
 	P115LibraryRootCID string `json:"p115_library_root_cid"`
 	P115AuthSource     string `json:"p115_auth_source"` // loom | manual
 	P115AccessMode     string `json:"p115_access_mode"` // auto | cd2 | p115
+	// NotifyViaLoom gates forwarding Sorter notifications through Loom's
+	// configured channels. Nil means enabled (default true).
+	NotifyViaLoom *bool `json:"notify_via_loom,omitempty"`
 	TrashRetentionDays int    `json:"trash_retention_days"`
 	OCRURL             string `json:"ocr_url"`
 	P115CookieSealed   string `json:"p115_cookie_sealed,omitempty"`
@@ -62,6 +67,16 @@ type Server struct {
 	riskCache    *handoff.LoomP115Status
 	riskAt       time.Time
 	riskWasOpen  bool
+	riskKey      string
+	reconcileMu  sync.Mutex
+	reconcileAgain atomic.Bool
+	reconcileForce atomic.Bool
+	reloadMu     sync.Mutex
+	linkDedupMu  sync.Mutex
+	linkCfgMu    sync.Mutex
+	// allowLoopbackLinks permits loopback loom_url values (same-host
+	// non-Docker deployments / tests). Default false.
+	allowLoopbackLinks bool
 	ocrClient    *ocr.Client
 	previewMu    sync.RWMutex
 	previewSnaps map[string]cachedPreviewSnap
@@ -112,6 +127,14 @@ func NewServer(cfg config.Config, store *storage.Store, webFS fs.FS) (*Server, e
 	s.reloadBackends()
 	s.handoff = handoff.NewConsumer(store, s.loadHandoffConfig)
 	s.exec = executor.New(store, bus, s)
+	s.exec.OnRunFinished = func(run storage.RunRecord, plan storage.PlanRecord) {
+		s.notifyRunFinished(run, plan)
+	}
+	s.exec.OnRunPaused = func(run storage.RunRecord, reason string) {
+		if strings.HasPrefix(reason, "LOOM_CIRCUIT_OPEN") || strings.HasPrefix(reason, "P115_RISK_STOPPED") {
+			s.notifyRunPausedCircuit(run, reason)
+		}
+	}
 
 	// S-SAF-14: Crash recovery for any interrupted runs on startup
 	backends := map[string]adapter.Backend{"local": s.localBE}
@@ -172,12 +195,14 @@ func (s *Server) loadAppSettings() AppSettings {
 	if st.TrashRetentionDays < 7 || st.TrashRetentionDays > 90 {
 		st.TrashRetentionDays = 30
 	}
-	if st.P115AuthSource != "loom" && st.P115AuthSource != "manual" {
-		if st.P115CookieSealed != "" {
-			st.P115AuthSource = "manual"
-		} else {
-			st.P115AuthSource = "loom"
-		}
+	// Manual-cookie auth is retired (115 is hosted by Loom): normalize any
+	// legacy stored cookie away in the returned copy; the next settings
+	// save persists the cleaned state.
+	st.P115CookieSealed = ""
+	st.P115AuthSource = "loom"
+	if st.NotifyViaLoom == nil {
+		v := true
+		st.NotifyViaLoom = &v
 	}
 	if st.P115AccessMode != "auto" && st.P115AccessMode != "cd2" && st.P115AccessMode != "p115" {
 		st.P115AccessMode = "auto"
@@ -336,33 +361,51 @@ func (s *Server) applyLoomBridgeState(br loombridge.State) {
 	}
 }
 
-// loomP115Status returns Loom's hosted-115 status with a 3s cache, or nil
-// when the link is not configured / Loom is unreachable (stale cache is
-// returned on fetch error for display purposes).
-func (s *Server) loomP115Status(ctx context.Context) *handoff.LoomP115Status {
+// loomP115Status returns Loom's hosted-115 status with a 3s cache. The
+// second return value reports freshness: it is false when the value came
+// from stale cache after a failed fetch (display paths may still show it,
+// but the circuit checker must treat non-fresh as unreachable). The cache
+// is keyed by the link URL + secret fingerprint so re-pairing to a
+// different Loom never serves the old endpoint's status.
+func (s *Server) loomP115Status(ctx context.Context) (*handoff.LoomP115Status, bool) {
 	linkCfg := s.loadLoomLinkConfig()
 	if !linkCfg.Enabled || strings.TrimSpace(linkCfg.LoomURL) == "" {
-		return nil
+		return nil, false
 	}
+	secret := s.linkSecret(linkCfg)
+	key := linkCfg.LoomURL + "|" + secretFingerprint(secret)
 	s.riskMu.Lock()
+	if s.riskKey != key {
+		s.riskKey = key
+		s.riskCache = nil
+		s.riskWasOpen = false
+	}
 	if s.riskCache != nil && time.Since(s.riskAt) < 3*time.Second {
 		st := s.riskCache
 		s.riskMu.Unlock()
-		return st
+		return st, true
 	}
 	s.riskMu.Unlock()
 	if s.handoff == nil {
-		return nil
+		return nil, false
 	}
 	fetchCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	st, err := s.handoff.FetchLoomP115Status(fetchCtx, linkCfg.LoomURL, s.linkSecret(linkCfg))
+	st, err := s.handoff.FetchLoomP115Status(fetchCtx, linkCfg.LoomURL, secret)
 	if err != nil {
 		s.riskMu.Lock()
 		defer s.riskMu.Unlock()
-		return s.riskCache
+		if s.riskKey != key {
+			return nil, false
+		}
+		return s.riskCache, false
 	}
 	s.riskMu.Lock()
+	if s.riskKey != key {
+		// Link config changed mid-fetch; don't poison the new key's cache.
+		s.riskMu.Unlock()
+		return st, true
+	}
 	wasOpen := s.riskWasOpen
 	s.riskCache = st
 	s.riskAt = time.Now()
@@ -375,7 +418,12 @@ func (s *Server) loomP115Status(ctx context.Context) *handoff.LoomP115Status {
 		}
 		s.bus.Publish("p115.circuit", map[string]any{"circuit": "open", "code": st.CircuitCode, "reopen_at": reopen})
 	}
-	return st
+	return st, true
+}
+
+func secretFingerprint(secret string) string {
+	sum := sha256.Sum256([]byte(secret))
+	return hex.EncodeToString(sum[:8])
 }
 
 func loomP115RiskMap(st *handoff.LoomP115Status) map[string]any {
@@ -409,6 +457,14 @@ func loomP115RiskMap(st *handoff.LoomP115Status) map[string]any {
 }
 
 func (s *Server) reloadBackends() {
+	// Serialize reloads (bridge callback, settings save, pairing paths can
+	// race) so an older config snapshot can never overwrite a newer one.
+	s.reloadMu.Lock()
+	defer s.reloadMu.Unlock()
+	s.riskMu.Lock()
+	s.riskCache = nil
+	s.riskWasOpen = false
+	s.riskMu.Unlock()
 	st := s.loadAppSettings()
 	allowed := []string{st.LocalMediaRoot}
 	addAllowed := func(p string) {
@@ -440,7 +496,7 @@ func (s *Server) reloadBackends() {
 	var p115BE *adapter.Cloud115Backend
 	p115Src := "none"
 	linkCfgForBE := s.loadLoomLinkConfig()
-	if linkCfgForBE.Enabled && strings.TrimSpace(linkCfgForBE.LoomURL) != "" {
+	if linkCfgForBE.Enabled && strings.TrimSpace(linkCfgForBE.LoomURL) != "" && s.linkSecret(linkCfgForBE) != "" {
 		p115BE = adapter.NewCloud115Backend(linkCfgForBE.LoomURL, s.linkSecret(linkCfgForBE))
 		p115Src = "loom_link"
 	}
@@ -716,8 +772,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	cd2Connected := s.cd2BE != nil
 	ocrOn := s.ocrClient != nil && s.ocrClient.Enabled()
 	s.mu.RUnlock()
-	st := s.loomP115Status(r.Context())
-	p115Connected := hasP115BE && st != nil && st.Connected
+	st, stFresh := s.loomP115Status(r.Context())
+	p115Connected := hasP115BE && stFresh && st != nil && st.Connected
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":             true,
 		"service":        "loom-sorter",
@@ -736,7 +792,9 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	inbox, _ := s.store.ListHandoffConsumed(10)
 	sources, _ := s.store.ListSources()
 	_, ruleRec, _ := s.currentRuleSet()
-	loomSt, _ := s.handoff.FetchLoomStatus(r.Context())
+	loomCtx, loomCancel := context.WithTimeout(r.Context(), 3*time.Second)
+	loomSt, _ := s.handoff.FetchLoomStatus(loomCtx)
+	loomCancel()
 
 	st := s.loadAppSettings()
 	cd2St := s.loadCD2Settings()
@@ -759,8 +817,8 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	p115Src := s.p115Source
 	cd2Connected := s.cd2BE != nil
 	s.mu.RUnlock()
-	p115St := s.loomP115Status(r.Context())
-	p115Connected := hasP115BE && p115St != nil && p115St.Connected
+	p115St, p115StFresh := s.loomP115Status(r.Context())
+	p115Connected := hasP115BE && p115StFresh && p115St != nil && p115St.Connected
 	linkCfg := s.loadLoomLinkConfig()
 	linkMode := s.loomLinkMode(bridgeSt, linkCfg)
 	eff115 := s.effective115Backend()
@@ -896,7 +954,8 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 			"effective_115_backend": s.effective115Backend(),
 			"trash_retention_days":  st.TrashRetentionDays,
 			"ocr_url":               st.OCRURL,
-			"has_p115_cookie":       st.P115CookieSealed != "",
+			"notify_via_loom":       st.NotifyViaLoom == nil || *st.NotifyViaLoom,
+			"has_p115_cookie":       false,
 			"p115_source":           p115Src,
 		},
 		"handoff": map[string]any{
@@ -947,6 +1006,7 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 			OCRURL             string `json:"ocr_url"`
 			P115Cookie         string `json:"p115_cookie"`
 			ClearP115Cookie    bool   `json:"clear_p115_cookie"`
+			NotifyViaLoom      *bool  `json:"notify_via_loom"`
 		} `json:"app"`
 		Handoff *struct {
 			Enabled            bool   `json:"enabled"`
@@ -1045,17 +1105,14 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 			cur.TrashRetentionDays = body.App.TrashRetentionDays
 		}
 		cur.OCRURL = strings.TrimRight(strings.TrimSpace(body.App.OCRURL), "/")
-		if body.App.ClearP115Cookie {
-			cur.P115CookieSealed = ""
-		} else if strings.TrimSpace(body.App.P115Cookie) != "" {
-			sealed, err := s.store.Seal(strings.TrimSpace(body.App.P115Cookie))
-			if err != nil {
-				writeErr(w, http.StatusInternalServerError, "SEAL_ERROR", err.Error())
-				return
-			}
-			cur.P115CookieSealed = sealed
-			// Legacy manual-cookie storage is retained for compat but no
-			// longer used: Loom owns the 115 connection and circuit state.
+		// Manual 115 Cookie is retired: always clear any legacy sealed value
+		// on save (Loom owns the 115 connection and circuit state). Any
+		// p115_cookie sent by older clients is ignored.
+		cur.P115CookieSealed = ""
+		cur.P115AuthSource = "loom"
+		if body.App.NotifyViaLoom != nil {
+			v := *body.App.NotifyViaLoom
+			cur.NotifyViaLoom = &v
 		}
 		_ = s.store.SetJSON("app_settings", cur)
 		s.reloadBackends()

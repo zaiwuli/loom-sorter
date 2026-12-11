@@ -425,7 +425,7 @@ onUnmounted(() => {
           <button
             type="button"
             class="h-7 px-2.5 rounded-md border border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-400 font-medium cursor-pointer"
-            @click="controlRun('cancel')"
+            @click="controlRun('abort')"
           >
             停止
           </button>
@@ -450,6 +450,7 @@ onUnmounted(() => {
           @open-workbench="switchTab('workbench')"
           @open-records="switchTab('records')"
           @open-settings="openConnectionConfig"
+          @reload-overview="loadOverview"
         />
 
         <WorkbenchView

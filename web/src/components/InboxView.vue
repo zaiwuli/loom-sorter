@@ -7,7 +7,7 @@ const props = defineProps({
   overview: { type: Object, default: () => ({}) }
 })
 
-const emit = defineEmits(['toast', 'organize-task', 'open-workbench', 'open-records', 'open-settings'])
+const emit = defineEmits(['toast', 'organize-task', 'open-workbench', 'open-records', 'open-settings', 'reload-overview'])
 
 const loading = ref(false)
 const data = ref({ available: false, items: [], stats: {} })
@@ -33,8 +33,10 @@ async function syncHandoff() {
   syncingHandoff.value = true
   try {
     const res = await api('/api/v1/handoff/poll', { method: 'POST' })
-    const n = res.count ?? (res.consumed ? res.consumed.length : 0)
-    emit('toast', n > 0 ? `已同步 ${n} 条解压交接清单` : '交接清单已是最新')
+    const accepted = (res.consumed || []).filter((c) => c.status === 'accepted').length
+    const total = res.count ?? (res.consumed ? res.consumed.length : 0)
+    emit('toast', accepted > 0 ? `已同步 ${total} 条交接清单，其中 ${accepted} 条已生成计划` : total > 0 ? `已处理 ${total} 条交接清单` : '交接清单已是最新')
+    emit('reload-overview')
     await loadTasks()
   } catch (e) {
     emit('toast', e.message, 'error')
@@ -136,30 +138,124 @@ function onSSEEvent(evName) {
   }
 }
 
+// --- Single-task deep link (?sort_task=<loom task id>) ---
+// Landing with sort_task focuses exactly that one task (focused card above
+// the list, list hidden) and auto-opens it in the workbench. If the task is
+// not in the local snapshot yet, actively sync from Loom before giving up;
+// only then show an explicit missing state — never silently dump the full
+// list. The URL param is stripped only after resolution so a refresh during
+// sync does not lose the target.
+const focusedTaskId = ref('')
+const focusedResolving = ref(false)
+const focusedMissing = ref(false)
+const focusedOpenedFor = ref('')
+
+const focusedTask = computed(() =>
+  focusedTaskId.value ? mergedItems.value.find((x) => String(x.id) === focusedTaskId.value) || null : null
+)
+
+function findFocusedTask() {
+  return mergedItems.value.find((x) => String(x.id) === focusedTaskId.value) || null
+}
+
+function stripSortTaskParam() {
+  try {
+    const params = new URLSearchParams(window.location.search)
+    params.delete('sort_task')
+    const clean = params.toString()
+    history.replaceState(null, '', window.location.pathname + (clean ? '?' + clean : '') + window.location.hash)
+  } catch {}
+}
+
+function clearFocused() {
+  focusedTaskId.value = ''
+  focusedMissing.value = false
+  focusedOpenedFor.value = ''
+  stripSortTaskParam()
+}
+
+async function resolveFocusedTask(forceSync) {
+  if (!focusedTaskId.value) return
+  focusedResolving.value = true
+  focusedMissing.value = false
+  try {
+    let found = findFocusedTask()
+    if (!found || forceSync) {
+      try {
+        await api('/api/v1/loom-bridge/sync', { method: 'POST' })
+        emit('reload-overview')
+        await loadTasks()
+        found = findFocusedTask()
+      } catch {}
+    }
+    if (found) {
+      const key = String(found.id)
+      if (focusedOpenedFor.value !== key) {
+        focusedOpenedFor.value = key
+        emit('organize-task', found)
+      }
+      stripSortTaskParam()
+    } else {
+      focusedMissing.value = true
+    }
+  } finally {
+    focusedResolving.value = false
+  }
+}
+
 defineExpose({ refresh: loadTasks, onSSEEvent })
 
 onMounted(async () => {
-  await loadTasks()
   try {
-    const params = new URLSearchParams(window.location.search)
-    const tid = params.get('sort_task')
-    if (tid) {
-      const found = mergedItems.value.find((x) => String(x.id) === String(tid))
-      if (found) {
-        emit('organize-task', found)
-      }
-      params.delete('sort_task')
-      const clean = params.toString()
-      history.replaceState(null, '', window.location.pathname + (clean ? '?' + clean : '') + window.location.hash)
-    }
+    const tid = new URLSearchParams(window.location.search).get('sort_task')
+    if (tid) focusedTaskId.value = String(tid)
   } catch {}
+  await loadTasks()
+  if (focusedTaskId.value) {
+    await resolveFocusedTask(false)
+  }
 })
 </script>
 
 <template>
   <div class="max-w-6xl mx-auto space-y-4">
+    <!-- Single-task focus (deep link ?sort_task=<id> from Loom) -->
+    <section v-if="focusedTaskId" class="loom-panel rounded-xl overflow-hidden">
+      <div class="px-4 py-3 border-b border-subtle flex items-center justify-between gap-2.5 flex-wrap">
+        <div class="text-sm font-semibold text-ink">
+          当前任务<span v-if="focusedTask" class="font-normal text-ink-secondary"> · {{ focusedTask.title }}</span>
+        </div>
+        <button type="button" class="h-7 px-2.5 rounded-md border border-subtle bg-surface hover:border-strong text-xs font-medium text-ink-secondary cursor-pointer" @click="clearFocused">查看全部任务</button>
+      </div>
+      <div class="p-4 space-y-3">
+        <div v-if="focusedResolving" class="text-sm text-ink-muted flex items-center gap-2">
+          <PluginIcon icon="refresh" class="w-4 h-4 animate-spin" />
+          <span>正在从云锦同步任务 #{{ focusedTaskId }}…</span>
+        </div>
+        <template v-else-if="focusedMissing">
+          <div class="text-sm text-ink">未找到任务 #{{ focusedTaskId }}</div>
+          <p class="text-xs text-ink-muted">该任务尚未同步到整理工具，或在云锦中已失效/被清理。请确认云锦中该任务仍存在后重试同步。</p>
+          <div class="flex items-center gap-2 flex-wrap">
+            <button type="button" class="h-8 px-3 rounded-lg bg-accent text-accent-fg text-xs font-semibold cursor-pointer" @click="resolveFocusedTask(true)">重新同步</button>
+            <button type="button" class="h-8 px-3 rounded-lg border border-subtle bg-surface hover:border-strong text-xs font-medium text-ink-secondary cursor-pointer" @click="clearFocused">查看全部任务</button>
+          </div>
+        </template>
+        <template v-else-if="focusedTask">
+          <div class="text-base font-semibold text-ink break-all">{{ focusedTask.title }}</div>
+          <div class="text-xs text-ink-muted space-y-1">
+            <div>类型：{{ focusedTask.kind === 'extract' ? '解压' : focusedTask.kind === 'handoff' ? '交接清单' : '离线' }} · 存储：{{ storageLabel(focusedTask) }} · 状态：{{ statusLabel(focusedTask.status) }}</div>
+            <div v-if="focusedTask.resolved_label || focusedTask.detail" class="break-all">{{ focusedTask.resolved_label || focusedTask.detail }}</div>
+          </div>
+          <div class="flex items-center gap-2 flex-wrap">
+            <button type="button" class="h-8 px-3 rounded-lg bg-accent text-accent-fg text-xs font-semibold cursor-pointer" @click="emit('organize-task', focusedTask)">开始整理</button>
+            <button type="button" class="h-8 px-3 rounded-lg border border-subtle bg-surface hover:border-strong text-xs font-medium text-ink-secondary cursor-pointer" @click="clearFocused">查看全部任务</button>
+          </div>
+        </template>
+      </div>
+    </section>
+
     <!-- Filter & Search Bar -->
-    <section class="loom-panel rounded-xl overflow-hidden">
+    <section v-if="!focusedTaskId" class="loom-panel rounded-xl overflow-hidden">
       <div class="px-4 py-3 border-b border-subtle flex items-center justify-between gap-2.5 flex-wrap">
         <div class="flex items-center gap-2 flex-wrap">
           <div class="inline-flex p-0.5 rounded-lg bg-subtle border border-subtle text-xs shrink-0">
@@ -190,7 +286,7 @@ onMounted(async () => {
             <PluginIcon icon="search" class="w-3.5 h-3.5 text-ink-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input v-model="query" placeholder="搜索任务名称..." class="w-full h-8 pl-8 pr-3 rounded-lg text-xs border border-subtle bg-subtle/60 focus:bg-surface focus:border-accent focus:outline-none" />
           </div>
-          <button type="button" title="同步云锦解压清单（立即拉取并生成待确认计划）" class="h-8 px-2.5 rounded-lg border border-subtle bg-surface hover:border-strong text-ink-secondary flex items-center justify-center gap-1 text-xs cursor-pointer disabled:opacity-50" :disabled="syncingHandoff" @click="syncHandoff">
+          <button type="button" title="同步云锦解压清单（立即拉取；按当前处理策略排队或生成待确认计划）" class="h-8 px-2.5 rounded-lg border border-subtle bg-surface hover:border-strong text-ink-secondary flex items-center justify-center gap-1 text-xs cursor-pointer disabled:opacity-50" :disabled="syncingHandoff" @click="syncHandoff">
             <PluginIcon icon="inbox" class="w-3.5 h-3.5" :class="syncingHandoff ? 'animate-spin' : ''" />
             <span class="hidden sm:inline">同步清单</span>
           </button>

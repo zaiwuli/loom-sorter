@@ -34,6 +34,7 @@ func TestLoomBidirectionalLinkPairNotifyAndTasks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
+	srv.allowLoopbackLinks = true
 	defer srv.Close()
 	sorterTS := httptest.NewServer(srv.Handler())
 	defer sorterTS.Close()

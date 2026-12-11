@@ -27,7 +27,7 @@ const foldDrawerOpen = ref(false)
 const settings = ref({
   loom_bridge: {},
   cd2: { enabled: false, connected: false, address: '', api_token: '', has_api_token: false, root_path: '/', library_root: '', min_interval_ms: 350 },
-  app: { local_media_root: '/media', local_library_root: '', p115_library_root_cid: '', p115_auth_source: 'loom', p115_access_mode: 'auto', effective_115_backend: 'none', trash_retention_days: 30, ocr_url: '', has_p115_cookie: false, p115_source: 'none', p115_cookie: '' },
+  app: { local_media_root: '/media', local_library_root: '', p115_library_root_cid: '', p115_auth_source: 'loom', p115_access_mode: 'auto', notify_via_loom: true, effective_115_backend: 'none', trash_retention_days: 30, ocr_url: '', has_p115_cookie: false, p115_source: 'none', p115_cookie: '' },
   git: { enabled: false, repo: '', branch: 'main', trees_dir: 'trees', plans_dir: 'plans', proxy_url: '', auto_clean_after_exec: false, has_token: false, token: '' }
 })
 const linkForm = ref({
@@ -75,7 +75,7 @@ const SETTING_GROUPS = computed(() => {
   const p115Status = ov.p115_risk?.circuit_open
     ? { state: 'warn', label: '风控冷却中' }
     : p115Ok
-      ? { state: 'active', label: ov.effective_115_backend === 'cd2' ? '经 CD2 在线' : '直连在线' }
+      ? { state: 'active', label: ov.effective_115_backend === 'cd2' ? '经 CD2 在线' : '经云锦在线' }
       : { state: 'warn', label: '未连接' }
 
   const effRoots = ov.effective_library_roots || {}
@@ -86,7 +86,7 @@ const SETTING_GROUPS = computed(() => {
       title: '核心连接与路径',
       items: [
         { id: 'loom_link', name: '云锦联动', desc: '配置共享数据目录或网络配对，接收云锦完成通知并同步交接清单', icon: 'link', status: linkStatus },
-        { id: 'p115', name: '115 网盘', desc: '选择 115 登录来源（借用云锦或单独填写）、访问方式（CD2 / 直连）与风控状态', icon: 'cloud', status: p115Status },
+        { id: 'p115', name: '115 网盘', desc: '经云锦联动使用 115、选择访问方式（CD2 / 115）并查看风控状态', icon: 'cloud', status: p115Status },
         { id: 'library', name: '整理目标库', desc: '明确 115 目标库与本地目标库的唯一生效路径及来源', icon: 'folder', status: { state: 'idle', label: libLabel } },
         { id: 'trash', name: '回收站策略', desc: '设置回收站文件保留天数（7–90 天），随时可在记录页恢复或清理', icon: 'trash', status: { state: 'idle', label: `${settings.value.app.trash_retention_days || 30} 天保留` } }
       ]
@@ -184,6 +184,16 @@ async function loadTokens() {
   } catch {}
 }
 
+async function saveNotifyToggle(v) {
+  settings.value.app.notify_via_loom = !!v
+  try {
+    await api('/api/v1/settings', { method: 'PUT', body: { app: { notify_via_loom: !!v } } })
+    emit('toast', v ? '已开启经云锦发送整理通知' : '已关闭经云锦发送整理通知')
+  } catch (e) {
+    emit('toast', e.message, 'error')
+  }
+}
+
 async function saveLoomLink() {
   saving.value = true
   try {
@@ -253,9 +263,8 @@ async function saveP115AndCD2() {
   try {
     const body = {
       app: {
-        p115_auth_source: settings.value.app.p115_auth_source,
-        p115_access_mode: settings.value.app.p115_access_mode,
-        p115_cookie: settings.value.app.p115_cookie.trim()
+        p115_auth_source: 'loom',
+        p115_access_mode: settings.value.app.p115_access_mode
       },
       cd2: {
         enabled: settings.value.cd2.enabled,
@@ -611,6 +620,11 @@ onMounted(loadAll)
           <span>允许联动通知自动执行安全小批量整理（关闭时仅保存为待确认草稿）</span>
         </label>
 
+        <label class="flex items-center gap-2.5 p-3 rounded-xl border border-subtle text-xs text-ink-secondary cursor-pointer">
+          <ToggleSwitch :modelValue="settings.app.notify_via_loom !== false" @update:modelValue="saveNotifyToggle" />
+          <span>整理重要事件通知经云锦发送（通过已配对的 Loom 通知渠道，整理工具不单独配置通知）</span>
+        </label>
+
         <div class="flex items-center gap-2.5 flex-wrap">
           <button type="button" :disabled="pairing" class="h-10 px-4 rounded-xl bg-accent hover:bg-accent-hover text-accent-fg text-sm font-semibold disabled:opacity-50 cursor-pointer" @click="pairLoomNow">
             {{ pairing ? '正在握手配对...' : '一键配对连接' }}
@@ -705,11 +719,11 @@ onMounted(loadAll)
         </div>
         <div class="rounded-xl bg-subtle/50 border border-subtle p-3">
           <div class="text-ink-muted">小时预算</div>
-          <div class="font-mono font-semibold text-ink mt-1">{{ overview.p115_risk?.hour_used || 0 }} / {{ overview.p115_risk?.hour_limit || 200 }}</div>
+          <div class="font-mono font-semibold text-ink mt-1">{{ overview.p115_risk?.hour_limit ? `${overview.p115_risk.hour_used || 0} / ${overview.p115_risk.hour_limit}` : '--' }}</div>
         </div>
         <div class="rounded-xl bg-subtle/50 border border-subtle p-3">
           <div class="text-ink-muted">日预算</div>
-          <div class="font-mono font-semibold text-ink mt-1">{{ overview.p115_risk?.day_used || 0 }} / {{ overview.p115_risk?.day_limit || 1200 }}</div>
+          <div class="font-mono font-semibold text-ink mt-1">{{ overview.p115_risk?.day_limit ? `${overview.p115_risk.day_used || 0} / ${overview.p115_risk.day_limit}` : '--' }}</div>
         </div>
       </div>
     </div>

@@ -30,8 +30,9 @@ type JournalPre struct {
 
 // JournalErr captures a sanitized error on failure.
 type JournalErr struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	Code      string `json:"code"`
+	Message   string `json:"message"`
+	Uncertain bool   `json:"uncertain,omitempty"` // write may have been applied remotely despite the error
 }
 
 // JournalEntry follows §6.5.3 Append-Only JSONL format.

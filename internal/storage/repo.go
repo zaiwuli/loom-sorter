@@ -221,6 +221,29 @@ func (s *Store) GetSnapshot(snapID string, includeItems bool) (Snapshot, bool, e
 	return snap, true, rows.Err()
 }
 
+// DeleteSnapshot removes a snapshot and its items (used to prune intermediate
+// snapshots written by multi-pass resume scans).
+func (s *Store) DeleteSnapshot(snapID string) error {
+	if snapID == "" {
+		return nil
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	tx, err := s.writeDB.Begin()
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM snapshot_items WHERE snapshot_id = ?`, snapID); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM snapshots WHERE id = ?`, snapID); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *Store) LatestSnapshot() (Snapshot, bool, error) {
 	var snapID string
 	err := s.readDB.QueryRow(`SELECT id FROM snapshots ORDER BY created_at DESC LIMIT 1`).Scan(&snapID)
@@ -618,20 +641,34 @@ func (s *Store) HandoffConsumedStatus(manifestID string) (string, bool) {
 // IsTerminalHandoffStatus reports whether a manifest must never be reprocessed.
 // error/stale/queued are retryable (transient scan failure, summary mismatch that
 // may resolve, or queued under queue_only awaiting an auto_preview/auto_safe policy).
+// partial (auto_safe executed incompletely; plan exists for manual follow-up) and
+// quarantined (attempt budget exhausted) are also terminal for polling/cursor.
 func IsTerminalHandoffStatus(status string) bool {
-	return status == "accepted" || status == "ignored"
+	return status == "accepted" || status == "ignored" || status == "partial" || status == "quarantined"
 }
 
-const handoffConsumedCols = `manifest_id, status, backend, output_ref, plan_id, detail, manifest_js, consumed_at`
+const handoffConsumedCols = `manifest_id, status, backend, output_ref, plan_id, detail, manifest_js, consumed_at, attempts, scan_job_id, next_retry_unix`
 
 func scanHandoffConsumed(rows *sql.Rows) (HandoffConsumed, error) {
 	var rec HandoffConsumed
-	err := rows.Scan(&rec.ManifestID, &rec.Status, &rec.Backend, &rec.OutputRef, &rec.PlanID, &rec.Detail, &rec.ManifestJS, &rec.ConsumedAt)
+	err := rows.Scan(&rec.ManifestID, &rec.Status, &rec.Backend, &rec.OutputRef, &rec.PlanID, &rec.Detail, &rec.ManifestJS, &rec.ConsumedAt, &rec.Attempts, &rec.ScanJobID, &rec.NextRetryUnix)
 	if err != nil {
 		return rec, err
 	}
 	rec.enrichFromManifestJS()
 	return rec, nil
+}
+
+// GetHandoffConsumed returns the stored record for one manifest, if any.
+func (s *Store) GetHandoffConsumed(manifestID string) (HandoffConsumed, bool) {
+	var rec HandoffConsumed
+	err := s.readDB.QueryRow(`SELECT `+handoffConsumedCols+` FROM handoff_consumed WHERE manifest_id = ?`, manifestID).
+		Scan(&rec.ManifestID, &rec.Status, &rec.Backend, &rec.OutputRef, &rec.PlanID, &rec.Detail, &rec.ManifestJS, &rec.ConsumedAt, &rec.Attempts, &rec.ScanJobID, &rec.NextRetryUnix)
+	if err != nil {
+		return HandoffConsumed{}, false
+	}
+	rec.enrichFromManifestJS()
+	return rec, true
 }
 
 // ListHandoffRetryable returns manifests in retryable states (error/stale/queued)
@@ -664,10 +701,14 @@ func (s *Store) SaveHandoffConsumed(rec HandoffConsumed) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	_, err := s.writeDB.Exec(`
-		INSERT INTO handoff_consumed(manifest_id, status, backend, output_ref, plan_id, detail, manifest_js, consumed_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(manifest_id) DO UPDATE SET status=excluded.status, plan_id=excluded.plan_id, detail=excluded.detail`,
-		rec.ManifestID, rec.Status, rec.Backend, rec.OutputRef, rec.PlanID, rec.Detail, rec.ManifestJS, rec.ConsumedAt)
+		INSERT INTO handoff_consumed(manifest_id, status, backend, output_ref, plan_id, detail, manifest_js, consumed_at, attempts, scan_job_id, next_retry_unix)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(manifest_id) DO UPDATE SET
+			status=excluded.status, backend=excluded.backend, output_ref=excluded.output_ref,
+			plan_id=excluded.plan_id, detail=excluded.detail, manifest_js=excluded.manifest_js,
+			consumed_at=excluded.consumed_at, attempts=excluded.attempts,
+			scan_job_id=excluded.scan_job_id, next_retry_unix=excluded.next_retry_unix`,
+		rec.ManifestID, rec.Status, rec.Backend, rec.OutputRef, rec.PlanID, rec.Detail, rec.ManifestJS, rec.ConsumedAt, rec.Attempts, rec.ScanJobID, rec.NextRetryUnix)
 	return err
 }
 

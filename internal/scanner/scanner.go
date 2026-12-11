@@ -120,7 +120,6 @@ func (sc *Scanner) runScan(ctx context.Context, be adapter.Backend, rs *rules.Ru
 	}
 
 	deadline := time.Now().Add(time.Duration(job.TimeBudgetSec) * time.Second)
-	dirsThisPass := 0
 	items := existingItems
 	dirNodes := existingDirs
 	snapID := id.NewULID()
@@ -147,7 +146,7 @@ func (sc *Scanner) runScan(ctx context.Context, be adapter.Backend, rs *rules.Ru
 			job.TruncateReason = "TIME_BUDGET_REACHED"
 			break
 		}
-		if dirsThisPass >= job.MaxDirs {
+		if job.Cursor.DirsVisited >= job.MaxDirs {
 			job.Truncated = true
 			job.TruncateReason = "MAX_DIRS_REACHED"
 			break
@@ -180,15 +179,24 @@ func (sc *Scanner) runScan(ctx context.Context, be adapter.Backend, rs *rules.Ru
 			}
 			return job, storage.Snapshot{}, err
 		}
-		job.Cursor.Queue = job.Cursor.Queue[1:]
-		dirsThisPass++
-		job.Cursor.DirsVisited++
-
+		// The directory stays at the queue head until fully consumed. If the
+		// item cap hits mid-listing, record the next unconsumed entry index in
+		// Offset and stop; a resume re-lists the directory and skips the
+		// already-consumed prefix instead of losing the tail (previously the
+		// head was popped first and the tail was silently dropped, after
+		// which the snapshot could wrongly report Complete=true).
 		includeHidden := rs != nil && rs.Defaults.IncludeHidden
-		for _, e := range entries {
+		partialDir := false
+		for idx, e := range entries {
+			if idx < cur.Offset {
+				continue
+			}
 			if len(items) >= job.MaxItems {
 				job.Truncated = true
 				job.TruncateReason = "MAX_ITEMS_REACHED"
+				cur.Offset = idx
+				job.Cursor.Queue[0] = cur
+				partialDir = true
 				break
 			}
 			rel := e.Name
@@ -267,6 +275,11 @@ func (sc *Scanner) runScan(ctx context.Context, be adapter.Backend, rs *rules.Ru
 				}
 			}
 		}
+		if partialDir {
+			break
+		}
+		job.Cursor.Queue = job.Cursor.Queue[1:]
+		job.Cursor.DirsVisited++
 	}
 
 	// Stamp new snapshotID on all items (including resumed ones)

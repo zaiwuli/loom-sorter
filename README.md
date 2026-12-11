@@ -14,7 +14,7 @@ Loom Sorter 与专注解压的 [Loom v2](https://github.com/zaiwuli/Loom) 松耦
 - **安全底线**：
   - 所有写操作必须经不可变 `Plan`（绑定 `content_hash`）审批；拒绝任何 `overwrite/replace`。
   - 破坏性操作按类别二次确认；常规整理零硬删除（`trash` 移入 `.sorter-trash/<run_id>/` 保留 30 天），永久清除须经独立 `purge` Plan 与确认短语。
-  - WAL 追加写 JSONL 日志（`fsync`）、Canary 首波 ≤ 50 项失败即停、115 分波限速（默认 `200/h`、`1200/day`）、崩溃恢复与选择性/整批回滚（含 `DRIFTED` 检测与依赖闭合）。
+  - WAL 追加写 JSONL 日志（`fsync`）、Canary 首波 ≤ 50 项失败即停、115 分波限速经云锦统一配额与冷却管理（见 Loom 的 `LOOM_P115_HOURLY_LIMIT`/`LOOM_P115_DAILY_LIMIT`）、崩溃恢复与选择性/整批回滚（含 `DRIFTED` 检测与依赖闭合）。
 - **外部 AI / Git 协作 & 可选 OCR 侧车**：开放 `sorter.snapshot/v1`（三档脱敏 + gzip）、`sorter.plan-proposal/v1`、`RulePatch` 增量审阅合并、代理隔离 GitHub 同步，以及 `profiles: ["ocr"]` 按需启停的 RapidOCR 侧车。
 - **平滑迁移**：支持一次性导入 Loom v2 升级时导出的 `legacy-organize-export` JSON 并输出逐条迁移报告。
 

@@ -15,6 +15,7 @@ type AdapterError struct {
 	Uncertain  bool
 	RemoteCode string
 	Step       string
+	Message    string // human-readable detail from the peer, kept for logs/journals
 }
 
 func (e *AdapterError) Error() string {

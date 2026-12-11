@@ -132,6 +132,9 @@ func ValidateManifest(m Manifest) error {
 func ResolveLocalRef(ref, mediaRoot, workDir string) (string, error) {
 	ref = strings.TrimSpace(ref)
 	joinUnder := func(root string) (string, error) {
+		if strings.TrimSpace(root) == "" {
+			return "", errors.New("HANDOFF_REF_ROOT_NOT_CONFIGURED")
+		}
 		rel := ref[strings.Index(ref, ":")+1:]
 		rel = strings.TrimPrefix(rel, "/")
 		if strings.Contains(rel, "..") {
@@ -185,20 +188,33 @@ const handoffCursorKey = "handoff_cursor"
 
 // PollPendingManifests discovers unconsumed manifests from either local HandoffDir
 // or Loom HTTP Handoff API. A persisted cursor (highest manifest_id whose whole
-// prefix is terminal: accepted/ignored) lets polls resume instead of re-reading
-// everything; retryable rows (error/stale/queued) are re-offered from the local
-// DB via their stored ManifestJS regardless of cursor position, so transient
-// failures are retried on a later poll instead of being lost forever.
-func (c *Consumer) PollPendingManifests(ctx context.Context) ([]Manifest, error) {
+// prefix is terminal) lets polls resume instead of re-reading everything;
+// retryable rows (error/stale/queued) are re-offered from the local DB via
+// their stored ManifestJS regardless of cursor position, so transient failures
+// are retried on a later poll instead of being lost forever. force=true
+// (manual poll) bypasses per-manifest retry backoff.
+//
+// Cursor safety: the cursor only advances when every configured source
+// enumerated completely this poll. Unreadable/unparseable files and API
+// failures act as blockers, so a manifest missing from one poll's discovery
+// set can never be jumped over and lost.
+func (c *Consumer) PollPendingManifests(ctx context.Context, force bool) ([]Manifest, error) {
 	cfg := c.GetConfig()
 	var discovered []Manifest
+	nowUnix := time.Now().Unix()
 
 	cursor := ""
 	_, _ = c.Store.GetJSON(handoffCursorKey, &cursor)
 
+	enumComplete := true
+	blockers := map[string]bool{}
+
 	// 1. Local shared HandoffDir (same-host deployment)
 	if strings.TrimSpace(cfg.HandoffDir) != "" {
 		entries, err := os.ReadDir(cfg.HandoffDir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			enumComplete = false
+		}
 		if err == nil {
 			names := make([]string, 0, len(entries))
 			for _, e := range entries {
@@ -212,12 +228,17 @@ func (c *Consumer) PollPendingManifests(ctx context.Context) ([]Manifest, error)
 			}
 			sort.Strings(names)
 			for _, name := range names {
+				id := strings.TrimSuffix(name, ".json")
 				raw, err := os.ReadFile(filepath.Join(cfg.HandoffDir, name))
 				if err != nil {
+					blockers[id] = true
+					enumComplete = false
 					continue
 				}
 				var m Manifest
 				if err := json.Unmarshal(raw, &m); err != nil {
+					blockers[id] = true
+					enumComplete = false
 					continue
 				}
 				discovered = append(discovered, m)
@@ -228,45 +249,65 @@ func (c *Consumer) PollPendingManifests(ctx context.Context) ([]Manifest, error)
 	// 2. Remote Loom Handoff API (cross-host or supplemental reconciliation)
 	if strings.TrimSpace(cfg.LoomURL) != "" {
 		apiItems, err := c.fetchManifestsAPI(ctx, cfg, cursor)
-		if err == nil {
+		if err != nil {
+			enumComplete = false
+		} else {
 			discovered = append(discovered, apiItems...)
 		}
 	}
 
-	// 3. Retryable DB rows (error/stale/queued) re-offered from stored ManifestJS.
-	if recs, err := c.Store.ListHandoffRetryable(100); err == nil {
+	// 3. Retryable DB rows (error/stale/queued) re-offered from stored ManifestJS,
+	// honoring exponential backoff unless forced.
+	if recs, err := c.Store.ListHandoffRetryable(500); err == nil {
 		for _, rec := range recs {
+			if !force && rec.NextRetryUnix > nowUnix {
+				continue
+			}
 			var m Manifest
 			if err := json.Unmarshal([]byte(rec.ManifestJS), &m); err == nil && m.ManifestID != "" {
 				discovered = append(discovered, m)
 			}
 		}
+	} else {
+		enumComplete = false
 	}
 
-	// Advance cursor over the longest terminal prefix among newly discovered ids.
-	idsSet := map[string]bool{}
-	var ids []string
-	for _, m := range discovered {
-		if m.ManifestID != "" && !idsSet[m.ManifestID] {
-			idsSet[m.ManifestID] = true
-			ids = append(ids, m.ManifestID)
+	// Advance cursor over the longest terminal prefix among newly discovered ids,
+	// stopping at unreadable files and never advancing on incomplete enumeration.
+	if enumComplete {
+		idsSet := map[string]bool{}
+		var ids []string
+		for _, m := range discovered {
+			if m.ManifestID != "" && !idsSet[m.ManifestID] {
+				idsSet[m.ManifestID] = true
+				ids = append(ids, m.ManifestID)
+			}
 		}
-	}
-	sort.Strings(ids)
-	newCursor := cursor
-	for _, id := range ids {
-		if id <= newCursor {
-			continue
+		for id := range blockers {
+			if !idsSet[id] {
+				idsSet[id] = true
+				ids = append(ids, id)
+			}
 		}
-		st, exists := c.Store.HandoffConsumedStatus(id)
-		if exists && storage.IsTerminalHandoffStatus(st) {
-			newCursor = id
-			continue
+		sort.Strings(ids)
+		newCursor := cursor
+		for _, id := range ids {
+			if id <= newCursor {
+				continue
+			}
+			if blockers[id] {
+				break
+			}
+			st, exists := c.Store.HandoffConsumedStatus(id)
+			if exists && storage.IsTerminalHandoffStatus(st) {
+				newCursor = id
+				continue
+			}
+			break
 		}
-		break
-	}
-	if newCursor != cursor {
-		_ = c.Store.SetJSON(handoffCursorKey, newCursor)
+		if newCursor != cursor {
+			_ = c.Store.SetJSON(handoffCursorKey, newCursor)
+		}
 	}
 
 	seen := map[string]bool{}
@@ -419,30 +460,6 @@ func (c *Consumer) FetchLoomP115Status(ctx context.Context, baseURL, secret stri
 		return nil, err
 	}
 	return &st, nil
-}
-
-// IsLoomCircuitOpen implements executor.LoomCircuitChecker (H-05).
-// Unknown status (Loom unreachable / not configured) is treated as NOT open:
-// the bridge path already syncs Loom's circuit into Sorter's own governor, and
-// failing closed on a transient HTTP error would pause runs indefinitely
-// awaiting manual resume. Callers wanting the strict bridge state should use
-// loombridge (see Server.IsLoomCircuitOpen).
-func (c *Consumer) IsLoomCircuitOpen(ctx context.Context) (bool, string) {
-	st, err := c.FetchLoomStatus(ctx)
-	if err != nil {
-		return false, ""
-	}
-	if st == nil {
-		return false, ""
-	}
-	if st.P115.Circuit == "open" {
-		reopen := ""
-		if st.P115.ReopenAt != nil {
-			reopen = *st.P115.ReopenAt
-		}
-		return true, reopen
-	}
-	return false, ""
 }
 
 // VerifyWebhookSecret enforces H-06 constant-time X-Webhook-Secret verification.

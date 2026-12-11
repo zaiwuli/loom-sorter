@@ -310,6 +310,9 @@ func TestHandoffV1CompatibilityAndLegacyMigration(t *testing.T) {
 	if pollResp2.Count != 1 || len(pollResp2.Consumed) != 1 || pollResp2.Consumed[0].ManifestID != "01JTESTSTALE00000000000002" {
 		t.Fatalf("expected only the stale manifest retried on second poll, got %+v", pollResp2.Consumed)
 	}
+	if pollResp2.Consumed[0].Status != "stale" {
+		t.Fatalf("expected retried manifest to still be stale before the file fix, got %+v", pollResp2.Consumed[0])
+	}
 
 	// Fix the stale manifest's summary; the retry must now accept it (proving
 	// stale no longer permanently loses the manifest).

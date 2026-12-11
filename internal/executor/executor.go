@@ -65,6 +65,30 @@ func (c *ControlSignal) WaitIfPaused() bool {
 	return c.aborted
 }
 
+// WaitIfPausedCtx waits until resumed/aborted or ctx expires. The ctx expiry
+// is broadcast into the cond wait so a paused run can be bounded by the
+// caller's timeout (e.g. the 10-minute auto_safe execution budget) instead
+// of blocking forever awaiting a manual resume.
+func (c *ControlSignal) WaitIfPausedCtx(ctx context.Context) bool {
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			c.mu.Lock()
+			c.cond.Broadcast()
+			c.mu.Unlock()
+		case <-done:
+		}
+	}()
+	defer close(done)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for c.paused && !c.aborted && ctx.Err() == nil {
+		c.cond.Wait()
+	}
+	return c.aborted || ctx.Err() != nil
+}
+
 func (c *ControlSignal) IsAborted() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -78,6 +102,12 @@ type Executor struct {
 	LoomChecker  LoomCircuitChecker
 	WaveSleep    time.Duration // default 30s for p115 (overridable in tests)
 	EmptySpacing time.Duration // default 650ms for p115 rmdir_empty (S-SAF-12)
+	// OnRunFinished, when set, is invoked after every Execute that produced
+	// a run record (success or failure). Used for Loom-forwarded notifications.
+	OnRunFinished func(run storage.RunRecord, plan storage.PlanRecord)
+	// OnRunPaused, when set, is invoked when a run pauses for risk-control
+	// circuit reasons (wave-boundary circuit check or fatal risk errors).
+	OnRunPaused func(run storage.RunRecord, reason string)
 
 	rootLocksMu sync.Mutex
 	rootLocks   map[string]*sync.Mutex
@@ -205,6 +235,14 @@ func (e *Executor) RecoverInterruptedRuns(ctx context.Context, backends map[stri
 
 // Execute runs an already-approved Plan synchronously (callers may launch in a goroutine).
 func (e *Executor) Execute(ctx context.Context, plan storage.PlanRecord, be adapter.Backend) (storage.RunRecord, error) {
+	run, err := e.executeInternal(ctx, plan, be)
+	if e.OnRunFinished != nil && run.ID != "" {
+		e.OnRunFinished(run, plan)
+	}
+	return run, err
+}
+
+func (e *Executor) executeInternal(ctx context.Context, plan storage.PlanRecord, be adapter.Backend) (storage.RunRecord, error) {
 	if plan.Status != "approved" {
 		return storage.RunRecord{}, errors.New("PLAN_NOT_APPROVED: S-SAF-01 requires an approved plan")
 	}
@@ -261,13 +299,17 @@ func (e *Executor) Execute(ctx context.Context, plan storage.PlanRecord, be adap
 	currentWave := 0
 	waveOps := 0
 	waveStale := 0
+	// fatalAcknowledged records that the user explicitly resumed after a
+	// fatal-risk pause; the canary gate must not immediately re-pause for
+	// the same failure the user just acknowledged.
+	fatalAcknowledged := false
 
 	for _, op := range plan.Operations {
 		if cs.IsAborted() || ctx.Err() != nil {
 			run.Status = "aborted"
 			break
 		}
-		if cs.WaitIfPaused() {
+		if cs.WaitIfPausedCtx(ctx) {
 			run.Status = "aborted"
 			break
 		}
@@ -276,7 +318,7 @@ func (e *Executor) Execute(ctx context.Context, plan storage.PlanRecord, be adap
 		if op.Wave != currentWave {
 			// Finish Canary check after Wave 1
 			if currentWave == 1 {
-				run.CanaryResult.Passed = run.CanaryResult.Failed == 0
+				run.CanaryResult.Passed = run.CanaryResult.Failed == 0 || fatalAcknowledged
 				if !run.CanaryResult.Passed {
 					run.Status = "paused"
 					run.PauseReason = "CANARY_FAILED"
@@ -284,7 +326,7 @@ func (e *Executor) Execute(ctx context.Context, plan storage.PlanRecord, be adap
 					_ = e.Store.SaveRun(run)
 					e.publish("run.paused", run)
 					cs.Pause()
-					if cs.WaitIfPaused() {
+					if cs.WaitIfPausedCtx(ctx) {
 						run.Status = "aborted"
 						break
 					}
@@ -310,8 +352,11 @@ func (e *Executor) Execute(ctx context.Context, plan storage.PlanRecord, be adap
 					run.PauseReason = "LOOM_CIRCUIT_OPEN:" + reopenAt
 					_ = e.Store.SaveRun(run)
 					e.publish("run.paused", run)
+					if e.OnRunPaused != nil {
+						e.OnRunPaused(run, run.PauseReason)
+					}
 					cs.Pause()
-					if cs.WaitIfPaused() {
+					if cs.WaitIfPausedCtx(ctx) {
 						run.Status = "aborted"
 						break
 					}
@@ -358,7 +403,7 @@ func (e *Executor) Execute(ctx context.Context, plan storage.PlanRecord, be adap
 		// WAL Step 2: Record terminal outcome (applied | failed | skipped)
 		var jErr *storage.JournalErr
 		if opErr != nil {
-			jErr = &storage.JournalErr{Code: classifyErrCode(opErr), Message: sanitizeErrorMsg(opErr.Error())}
+			jErr = &storage.JournalErr{Code: classifyErrCode(opErr), Message: sanitizeErrorMsg(opErr.Error()), Uncertain: journalUncertain(opErr)}
 		}
 		if jSaveErr := e.Store.AppendJournal(storage.JournalEntry{
 			Run:        run.ID,
@@ -381,6 +426,7 @@ func (e *Executor) Execute(ctx context.Context, plan storage.PlanRecord, be adap
 			return run, fmt.Errorf("persist journal seq=%d: %w", effOp.Seq, jSaveErr)
 		}
 
+		stopAfterSwitch := false
 		switch phase {
 		case "applied":
 			run.Counters.Applied++
@@ -413,15 +459,39 @@ func (e *Executor) Execute(ctx context.Context, plan storage.PlanRecord, be adap
 			if currentWave == 1 {
 				run.CanaryResult.Failed++
 			}
-			// If fatal 115 risk error during rmdir_empty, break out cleanly without failing prior moves (S-SAF-12)
-			if effOp.OpType == "rmdir_empty" && adapter.IsFatalRiskError(opErr) {
-				run.PauseReason = "P115_RISK_STOPPED_EMPTY_CLEANUP"
-				break
+			// Fatal 115 risk errors stop the run cleanly for ANY op type
+			// (previously only rmdir_empty, and the break only exited the
+			// switch, so the loop kept hammering a dying backend).
+			if adapter.IsFatalRiskError(opErr) {
+				run.Status = "paused"
+				if effOp.OpType == "rmdir_empty" {
+					run.PauseReason = "P115_RISK_STOPPED_EMPTY_CLEANUP"
+				} else {
+					run.PauseReason = "P115_RISK_STOPPED"
+				}
+				_ = e.Store.SaveRun(run)
+				e.publish("run.paused", run)
+				if e.OnRunPaused != nil {
+					e.OnRunPaused(run, run.PauseReason)
+				}
+				cs.Pause()
+				if cs.WaitIfPausedCtx(ctx) {
+					run.Status = "aborted"
+					stopAfterSwitch = true
+				} else {
+					run.Status = "running"
+					run.PauseReason = ""
+					fatalAcknowledged = true
+				}
 			}
 		}
+		if stopAfterSwitch {
+			break
+		}
 
-		// S-SAF-10: Canary immediate pause on first failure
-		if currentWave == 1 && run.CanaryResult.Failed > 0 {
+		// S-SAF-10: Canary immediate pause on first failure (unless the user
+		// already acknowledged this exact failure via a fatal-risk resume).
+		if currentWave == 1 && run.CanaryResult.Failed > 0 && !fatalAcknowledged {
 			run.Status = "paused"
 			run.PauseReason = "CANARY_FAILED"
 			run.CanaryResult.Passed = false
@@ -429,7 +499,7 @@ func (e *Executor) Execute(ctx context.Context, plan storage.PlanRecord, be adap
 			_ = e.Store.SaveRun(run)
 			e.publish("run.paused", run)
 			cs.Pause()
-			if cs.WaitIfPaused() {
+			if cs.WaitIfPausedCtx(ctx) {
 				run.Status = "aborted"
 				break
 			}
@@ -444,7 +514,7 @@ func (e *Executor) Execute(ctx context.Context, plan storage.PlanRecord, be adap
 			_ = e.Store.SaveRun(run)
 			e.publish("run.paused", run)
 			cs.Pause()
-			if cs.WaitIfPaused() {
+			if cs.WaitIfPausedCtx(ctx) {
 				run.Status = "aborted"
 				break
 			}
@@ -576,6 +646,15 @@ func resolveTrashRunPath(op storage.PlanOperation, runID string) storage.PlanOpe
 }
 
 func classifyErrCode(err error) string {
+	// Structured path first: preserves codes that only exist on the
+	// Loom-hosted link contract (REMOTE_COOLDOWN, LOOM_LINK_TIMEOUT, ...).
+	var aErr *adapter.AdapterError
+	if errors.As(err, &aErr) && aErr.Code != "" {
+		return aErr.Code
+	}
+	if errors.Is(err, adapter.ErrCooldownActive) {
+		return "REMOTE_COOLDOWN"
+	}
 	msg := err.Error()
 	for _, code := range []string{"STALE_PRECONDITION", "REMOTE_CIRCUIT_OPEN", "REQUEST_BUDGET_EXCEEDED", "TARGET_EXISTS", "DIR_NOT_EMPTY", "EMPTY_CLEANUP_BATCH_LIMIT_20"} {
 		if strings.Contains(msg, code) {
@@ -583,6 +662,16 @@ func classifyErrCode(err error) string {
 		}
 	}
 	return "EXEC_ERROR"
+}
+
+// journalUncertain reports whether the failed write may have been applied
+// remotely despite the error (transport timeouts, partial multi-step ops).
+func journalUncertain(err error) bool {
+	var aErr *adapter.AdapterError
+	if errors.As(err, &aErr) {
+		return aErr.Uncertain
+	}
+	return false
 }
 
 func sanitizeErrorMsg(msg string) string {

@@ -29,11 +29,15 @@ func BuildRollbackPlan(ctx context.Context, store *storage.Store, be adapter.Bac
 	}
 	latest := storage.LatestJournalBySeq(entries)
 
-	// Collect all applied entries
+	// Collect all applied entries. Failed-but-uncertain entries (write may
+	// have landed remotely before the error) are included as reversal
+	// candidates too: the rollback execution re-verifies preconditions, so
+	// reversing a never-applied op safely skips instead of stranding it.
 	appliedBySeq := map[int]storage.JournalEntry{}
 	var appliedSeqs []int
 	for _, ent := range latest {
-		if ent.Phase == "applied" {
+		isUncertainFailed := ent.Phase == "failed" && ent.Err != nil && ent.Err.Uncertain
+		if ent.Phase == "applied" || isUncertainFailed {
 			appliedBySeq[ent.Seq] = ent
 			appliedSeqs = append(appliedSeqs, ent.Seq)
 		}
@@ -90,6 +94,29 @@ func BuildRollbackPlan(ctx context.Context, store *storage.Store, be adapter.Bac
 			stats.IrreversibleCount++
 			stats.WarningCount++
 			continue
+		}
+
+		// Uncertain-failed writes have no journaled Actual (the executor only
+		// records Actual on success). Probe the destination live: only if the
+		// object is verifiably there do we synthesize Actual and build the
+		// inverse op; otherwise surface an explicit unresolved warning
+		// instead of silently skipping (which previously made the whole
+		// uncertain-rollback path a no-op).
+		if ent.Actual == nil && ent.Phase == "failed" && ent.Err != nil && ent.Err.Uncertain && be != nil {
+			if probed, ok := probeUncertainActual(ctx, be, run.Backend, ent); ok {
+				entCopy := probed
+				ent.Actual = &entCopy
+			} else {
+				conflicts = append(conflicts, storage.PlanConflict{
+					Code:     "UNCERTAIN_UNRESOLVED",
+					Blocking: false,
+					Seq:      seq,
+					Target:   ent.Dst.Ref,
+					Message:  fmt.Sprintf("seq=%d (%s) 执行结果不确定且目标探测未确认落盘，跳过自动回滚，请人工核对", seq, ent.Op),
+				})
+				stats.WarningCount++
+				continue
+			}
 		}
 
 		// S-RB-02: Verify live state still matches journal actual (DRIFTED check)
@@ -255,6 +282,57 @@ func BuildPurgePlan(backend, libraryRoot, trashRunID string) (storage.PlanRecord
 		CreatedAt:  now,
 		UpdatedAt:  now,
 	}, nil
+}
+
+// probeUncertainActual live-probes the destination of an uncertain-failed
+// journal entry. It returns the synthesized Actual only when the object is
+// confirmed present at the destination.
+func probeUncertainActual(ctx context.Context, be adapter.Backend, backend string, ent storage.JournalEntry) (storage.JournalRef, bool) {
+	switch ent.Op {
+	case "move", "rename", "move_rename", "merge_into", "trash", "quarantine":
+		if backend == "p115" {
+			fid := strings.TrimPrefix(ent.Src.Ref, "fid:")
+			parentCID := strings.TrimPrefix(ent.Dst.Parent, "fid:")
+			if fid == "" || parentCID == "" {
+				return storage.JournalRef{}, false
+			}
+			st, ok, err := be.Stat(ctx, storage.BackendRef{FID: fid, ParentCID: parentCID})
+			if err != nil || !ok {
+				return storage.JournalRef{}, false
+			}
+			return storage.JournalRef{Ref: "fid:" + fid, Parent: "fid:" + parentCID, Name: st.Name}, true
+		}
+		probePath := filepath.Join(ent.Dst.Parent, ent.Dst.Name)
+		st, ok, err := be.Stat(ctx, storage.BackendRef{Path: probePath, ParentCID: ent.Dst.Parent})
+		if err != nil || !ok {
+			return storage.JournalRef{}, false
+		}
+		return storage.JournalRef{Ref: probePath, Parent: ent.Dst.Parent, Name: st.Name}, true
+	case "mkdir":
+		if backend == "p115" {
+			parentCID := strings.TrimPrefix(ent.Dst.Parent, "fid:")
+			if parentCID == "" {
+				return storage.JournalRef{}, false
+			}
+			entries, err := be.ListDir(ctx, storage.BackendRef{FID: parentCID})
+			if err != nil {
+				return storage.JournalRef{}, false
+			}
+			for _, e := range entries {
+				if e.Kind == "dir" && e.Name == ent.Dst.Name {
+					return storage.JournalRef{Ref: "fid:" + e.BackendRef.FID, Parent: "fid:" + parentCID, Name: e.Name}, true
+				}
+			}
+			return storage.JournalRef{}, false
+		}
+		probePath := filepath.Join(ent.Dst.Parent, ent.Dst.Name)
+		st, ok, err := be.Stat(ctx, storage.BackendRef{Path: probePath, ParentCID: ent.Dst.Parent})
+		if err != nil || !ok || st.Kind != "dir" {
+			return storage.JournalRef{}, false
+		}
+		return storage.JournalRef{Ref: probePath, Parent: ent.Dst.Parent, Name: st.Name}, true
+	}
+	return storage.JournalRef{}, false
 }
 
 func journalRefToBackendRef(backend string, jr storage.JournalRef) storage.BackendRef {

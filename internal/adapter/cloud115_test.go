@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -43,7 +44,8 @@ func TestCloud115StatParentCacheAndInvalidation(t *testing.T) {
 	// After invalidation, Stat attempts live ListDir -> fails with P115_NOT_CONNECTED (no Loom URL)
 	be.InvalidateDirCache("parent1")
 	_, _, err = be.Stat(context.Background(), storage.BackendRef{FID: "f1", ParentCID: "parent1"})
-	if err == nil {
-		t.Fatalf("expected error after cache invalidation with nil client")
+	var aErr *AdapterError
+	if !errors.As(err, &aErr) || aErr.Code != "P115_NOT_CONNECTED" {
+		t.Fatalf("expected P115_NOT_CONNECTED AdapterError after invalidation, got %T %+v", err, err)
 	}
 }

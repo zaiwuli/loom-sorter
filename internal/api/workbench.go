@@ -242,9 +242,11 @@ func (s *Server) saveLoomTaskState(taskID string, st loomTaskSortState) error {
 
 func (s *Server) handleListLoomTasks(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
-	p115Connected := s.p115BE != nil
+	hasP115BE := s.p115BE != nil
 	cd2Connected := s.cd2BE != nil
 	s.mu.RUnlock()
+	p115St, p115Fresh := s.loomP115Status(r.Context())
+	p115Connected := hasP115BE && p115Fresh && p115St != nil && p115St.Connected
 	var br loombridge.State
 	if s.bridge != nil {
 		br, _ = s.bridge.SyncIfChanged(r.Context())

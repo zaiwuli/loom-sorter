@@ -248,6 +248,15 @@ CREATE TABLE IF NOT EXISTS folder_policies (
 CREATE INDEX IF NOT EXISTS idx_folder_policies_backend ON folder_policies(backend);
 `,
 	},
+	{
+		version: 3,
+		name:    "handoff_retry_state",
+		sql: `
+ALTER TABLE handoff_consumed ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE handoff_consumed ADD COLUMN scan_job_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE handoff_consumed ADD COLUMN next_retry_unix INTEGER NOT NULL DEFAULT 0;
+`,
+	},
 }
 
 func (s *Store) migrate() error {

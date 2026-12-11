@@ -31,6 +31,10 @@ type ScanQueueEntry struct {
 	ParentItemID string `json:"parent_item_id"`
 	Depth        int    `json:"depth"`
 	Name         string `json:"name"`
+	// Offset is the number of entries of this directory already consumed by a
+	// previous truncated pass (item cap hit mid-listing). Resuming skips them
+	// instead of dropping the directory's tail.
+	Offset int `json:"offset,omitempty"`
 }
 
 // ScanJob tracks an in-progress, truncated, or completed directory scan.
@@ -265,6 +269,14 @@ type HandoffConsumed struct {
 	Detail     string `json:"detail,omitempty"`
 	ManifestJS string `json:"manifest_js,omitempty"`
 	ConsumedAt string `json:"consumed_at"`
+	// Attempts counts failed processing attempts (error/stale); after the
+	// quarantine threshold the manifest is dead-lettered (status quarantined).
+	Attempts int `json:"attempts,omitempty"`
+	// ScanJobID is the resumable scan job for this manifest's output, so a
+	// retry resumes scanning instead of restarting (and re-burning budget).
+	ScanJobID string `json:"scan_job_id,omitempty"`
+	// NextRetryUnix gates background retries with exponential backoff.
+	NextRetryUnix int64 `json:"next_retry_unix,omitempty"`
 	// LoomTaskID/Title/ErrorMessage are read-time projections parsed from
 	// ManifestJS (not DB columns) so the inbox UI can link a manifest back
 	// to its Loom task and show the archive name.

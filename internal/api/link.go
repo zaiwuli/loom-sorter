@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -71,8 +72,45 @@ func (s *Server) loadLoomLinkConfig() LoomLinkConfig {
 }
 
 func (s *Server) saveLoomLinkConfig(cfg LoomLinkConfig) error {
+	s.linkCfgMu.Lock()
+	defer s.linkCfgMu.Unlock()
 	cfg.OnNotifyMode = normalizeNotifyMode(cfg.OnNotifyMode)
 	return s.store.SetJSON("loom_link_config", cfg)
+}
+
+// validateLinkURLHost rejects URLs whose host is loopback/metadata or which
+// embed credentials/query/fragment — the adopted loom_url must never point
+// the backend at arbitrary internal services via a pairing handshake.
+func validateLinkURLHost(raw string, allowLoopback bool) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("无效的服务地址")
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("服务地址不允许包含内嵌凭据、查询或片段")
+	}
+	if allowLoopback {
+		return nil
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") || host == "metadata.google.internal" {
+		return fmt.Errorf("不允许指向回环或云元数据地址：%s", u.Hostname())
+	}
+	if ip := net.ParseIP(u.Hostname()); ip != nil && (ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()) {
+		return fmt.Errorf("不允许指向回环或云元数据地址：%s", u.Hostname())
+	}
+	return nil
+}
+
+// updateLoomLinkConfig performs load-modify-save atomically under linkCfgMu
+// so concurrent handshakes/notifies cannot resurrect stale snapshots.
+func (s *Server) updateLoomLinkConfig(mut func(*LoomLinkConfig)) error {
+	s.linkCfgMu.Lock()
+	defer s.linkCfgMu.Unlock()
+	cur := s.loadLoomLinkConfig()
+	mut(&cur)
+	cur.OnNotifyMode = normalizeNotifyMode(cur.OnNotifyMode)
+	return s.store.SetJSON("loom_link_config", cur)
 }
 
 func (s *Server) linkSecret(cfg LoomLinkConfig) string {
@@ -110,9 +148,9 @@ func (s *Server) verifyHandshakeSecret(r *http.Request) bool {
 	expected := s.linkSecret(cfg)
 	got := strings.TrimSpace(r.Header.Get("X-Link-Secret"))
 	if expected == "" {
-		// Adopt-on-first-pair requires a presented secret to adopt; a bare
-		// handshake with no secret anywhere stays rejected.
-		return got != ""
+		// Adopt-on-first-pair requires a presented secret of minimum length
+		// to adopt; a bare or trivially weak secret stays rejected.
+		return len(got) >= 8
 	}
 	if got == "" {
 		return false
@@ -244,6 +282,12 @@ func (s *Server) handleSaveLink(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "INVALID_URL", err.Error())
 			return
 		}
+		if u != "" {
+			if verr := validateLinkURLHost(u, s.allowLoopbackLinks); verr != nil {
+				writeErr(w, http.StatusBadRequest, "INVALID_URL", verr.Error())
+				return
+			}
+		}
 		cur.LoomURL = u
 	}
 	if strings.TrimSpace(body.SelfURL) != "" {
@@ -308,6 +352,10 @@ func (s *Server) handlePairWithLoom(w http.ResponseWriter, r *http.Request) {
 	loomURL, err := normalizeHTTPURL(loomURL)
 	if err != nil || loomURL == "" {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "请先填写 Loom 的访问地址（例如 http://192.168.1.10:5656）"})
+		return
+	}
+	if verr := validateLinkURLHost(loomURL, s.allowLoopbackLinks); verr != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": verr.Error()})
 		return
 	}
 
@@ -434,20 +482,28 @@ func (s *Server) handleLinkHandshake(w http.ResponseWriter, r *http.Request) {
 		OfflineName       string `json:"offline_name"`
 	}
 	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&body)
-	adoptSecret := strings.TrimSpace(body.Secret)
-	if adoptSecret == "" {
-		adoptSecret = strings.TrimSpace(r.Header.Get("X-Link-Secret"))
-	}
+	// Only the header secret was actually verified; adopt exactly that.
+	adoptSecret := strings.TrimSpace(r.Header.Get("X-Link-Secret"))
 
-	cur := s.loadLoomLinkConfig()
-	if u, err := normalizeHTTPURL(body.LoomURL); err == nil && u != "" {
+	loomURL, urlErr := normalizeHTTPURL(body.LoomURL)
+	if urlErr != nil || loomURL == "" {
+		writeErr(w, http.StatusBadRequest, "INVALID_LOOM_URL", "loom_url 缺失或无效")
+		return
+	}
+	if verr := validateLinkURLHost(loomURL, s.allowLoopbackLinks); verr != nil {
+		writeErr(w, http.StatusBadRequest, "INVALID_LOOM_URL", verr.Error())
+		return
+	}
+	selfURL := inferRequestOrigin(r)
+	pairedAt := id.NowUTC()
+	saveErr := s.updateLoomLinkConfig(func(cur *LoomLinkConfig) {
 		cur.Enabled = true
-		cur.LoomURL = u
+		cur.LoomURL = loomURL
 		if cur.SelfURL == "" {
-			cur.SelfURL = inferRequestOrigin(r)
+			cur.SelfURL = selfURL
 		}
 		if adoptSecret != "" && cur.SecretSealed == "" {
-			if sealed, err := s.store.Seal(adoptSecret); err == nil {
+			if sealed, serr := s.store.Seal(adoptSecret); serr == nil {
 				cur.SecretSealed = sealed
 			}
 		}
@@ -469,17 +525,21 @@ func (s *Server) handleLinkHandshake(w http.ResponseWriter, r *http.Request) {
 		if body.OfflineName != "" {
 			cur.OfflineName = body.OfflineName
 		}
-		cur.LastPairedAt = id.NowUTC()
-		_ = s.saveLoomLinkConfig(cur)
-		s.reloadBackends()
-		go func(cfg LoomLinkConfig) {
-			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-			defer cancel()
-			_ = s.pullTasksFromLoomHTTP(ctx, cfg)
-			s.bus.Publish("loom.bridge", map[string]any{"available": true, "paired": true, "loom_url": cfg.LoomURL})
-		}(cur)
-		s.logEvent("info", "link", fmt.Sprintf("已接受来自 Loom (%s) 的双向配对", u))
+		cur.LastPairedAt = pairedAt
+	})
+	if saveErr != nil {
+		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "保存配对配置失败")
+		return
 	}
+	cur := s.loadLoomLinkConfig()
+	s.reloadBackends()
+	go func(cfg LoomLinkConfig) {
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+		_ = s.pullTasksFromLoomHTTP(ctx, cfg)
+		s.bus.Publish("loom.bridge", map[string]any{"available": true, "paired": true, "loom_url": cfg.LoomURL})
+	}(cur)
+	s.logEvent("info", "link", fmt.Sprintf("已接受来自 Loom (%s) 的双向配对", loomURL))
 
 	s.mu.RLock()
 	cd2Connected := s.cd2BE != nil
@@ -556,10 +616,13 @@ func (s *Server) handleLinkNotify(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Idempotent dedup by task_id + manifest_id (preferred) or task_id + updated_at.
+	// The read-modify-write of the dedup map is mutex-guarded: Loom fires one
+	// goroutine per task, and concurrent handlers previously lost entries.
 	dedupKey := fmt.Sprintf("%d:%d", body.TaskID, body.UpdatedAt)
 	if strings.TrimSpace(body.ManifestID) != "" {
 		dedupKey = fmt.Sprintf("%d:%s", body.TaskID, strings.TrimSpace(body.ManifestID))
 	}
+	s.linkDedupMu.Lock()
 	var seenMap map[string]int64
 	_, _ = s.store.GetJSON("link_notify_dedup", &seenMap)
 	if seenMap == nil {
@@ -586,18 +649,20 @@ func (s *Server) handleLinkNotify(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = s.store.SetJSON("link_notify_dedup", seenMap)
 	}
+	s.linkDedupMu.Unlock()
 
-	if body.CloudRootName != "" {
-		cfg.CloudRootName = body.CloudRootName
-	}
-	if body.ExtractOutputName != "" {
-		cfg.ExtractOutputName = body.ExtractOutputName
-	}
-	if body.OfflineName != "" {
-		cfg.OfflineName = body.OfflineName
-	}
-	cfg.LastNotifyAt = id.NowUTC()
-	_ = s.saveLoomLinkConfig(cfg)
+	_ = s.updateLoomLinkConfig(func(cur *LoomLinkConfig) {
+		if body.CloudRootName != "" {
+			cur.CloudRootName = body.CloudRootName
+		}
+		if body.ExtractOutputName != "" {
+			cur.ExtractOutputName = body.ExtractOutputName
+		}
+		if body.OfflineName != "" {
+			cur.OfflineName = body.OfflineName
+		}
+		cur.LastNotifyAt = id.NowUTC()
+	})
 
 	task := loombridge.LoomTask{
 		ID:         body.TaskID,
@@ -615,7 +680,10 @@ func (s *Server) handleLinkNotify(w http.ResponseWriter, r *http.Request) {
 		task.ResolvedRef = strings.TrimSpace(body.OutputRef)
 		// Expand the root alias to an absolute path when possible so inbox
 		// "organize" actions work in HTTP-only mode (no shared loom.db).
-		if resolved, err := handoff.ResolveLocalRef(task.ResolvedRef, s.cfg.MediaRoot, s.cfg.WorkDir); err == nil {
+		// Use the stored handoff config roots (same source the handoff
+		// processing path uses) rather than raw env config.
+		hc := s.loadHandoffConfig()
+		if resolved, err := handoff.ResolveLocalRef(task.ResolvedRef, hc.MediaRoot, hc.WorkDir); err == nil {
 			task.ResolvedRef = resolved
 		}
 		task.ResolvedLabel = strings.TrimSpace(body.OutputName)
@@ -672,16 +740,32 @@ func (s *Server) handleLinkNotify(w http.ResponseWriter, r *http.Request) {
 // pauses at the wave boundary instead of producing a batch of failures
 // (the run can be resumed once Loom is back).
 func (s *Server) IsLoomCircuitOpen(ctx context.Context) (bool, string) {
+	// Union of both sources: open if either reports open. The bridge result
+	// is only a fallback when no HTTP link is configured, never a shortcut
+	// to "closed" while the hosted status is unreachable/open.
+	bridgeOpen := false
+	bridgeReopen := ""
+	bridgeUsable := false
 	if s.bridge != nil {
 		if br, _ := s.bridge.SyncIfChanged(ctx); br.Available {
-			if br.CircuitOpen {
-				return true, br.CircuitReopenAt
-			}
-			return false, ""
+			bridgeUsable = true
+			bridgeOpen = br.CircuitOpen
+			bridgeReopen = br.CircuitReopenAt
 		}
 	}
-	st := s.loomP115Status(ctx)
-	if st == nil {
+	linkCfg := s.loadLoomLinkConfig()
+	linkConfigured := linkCfg.Enabled && strings.TrimSpace(linkCfg.LoomURL) != ""
+	if bridgeOpen {
+		return true, bridgeReopen
+	}
+	if !linkConfigured {
+		if bridgeUsable {
+			return false, ""
+		}
+		return true, "loom_unreachable"
+	}
+	st, fresh := s.loomP115Status(ctx)
+	if !fresh || st == nil {
 		return true, "loom_unreachable"
 	}
 	if !st.Connected {
@@ -732,13 +816,17 @@ func (s *Server) pullTasksFromLoomHTTP(ctx context.Context, cfg LoomLinkConfig) 
 		return 0
 	}
 	if res.CloudRootName != "" || res.ExtractOutputName != "" || res.OfflineName != "" {
-		cfg.CloudRootCID = res.CloudRootCID
-		cfg.CloudRootName = res.CloudRootName
-		cfg.ExtractOutputCID = res.ExtractOutputCID
-		cfg.ExtractOutputName = res.ExtractOutputName
-		cfg.OfflineCID = res.OfflineCID
-		cfg.OfflineName = res.OfflineName
-		_ = s.saveLoomLinkConfig(cfg)
+		// Apply onto a fresh snapshot under the lock (cfg here is a stale
+		// caller-provided copy; overwriting whole-config would clobber
+		// concurrent LastNotifyAt / pairing changes).
+		_ = s.updateLoomLinkConfig(func(cur *LoomLinkConfig) {
+			cur.CloudRootCID = res.CloudRootCID
+			cur.CloudRootName = res.CloudRootName
+			cur.ExtractOutputCID = res.ExtractOutputCID
+			cur.ExtractOutputName = res.ExtractOutputName
+			cur.OfflineCID = res.OfflineCID
+			cur.OfflineName = res.OfflineName
+		})
 	}
 	if len(res.Items) > 0 {
 		s.upsertLinkedLoomTasks(res.Items...)

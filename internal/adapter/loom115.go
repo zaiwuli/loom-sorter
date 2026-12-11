@@ -73,13 +73,17 @@ func (c *Cloud115Backend) cacheTTL() time.Duration {
 }
 
 func (c *Cloud115Backend) getCachedDir(cid string) ([]Entry, []PathSegment, bool) {
-	c.cacheMu.RLock()
-	defer c.cacheMu.RUnlock()
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
 	if c.dirCache == nil {
 		return nil, nil, false
 	}
 	item, ok := c.dirCache[cid]
-	if !ok || time.Now().After(item.expiresAt) {
+	if !ok {
+		return nil, nil, false
+	}
+	if time.Now().After(item.expiresAt) {
+		delete(c.dirCache, cid)
 		return nil, nil, false
 	}
 	entriesCopy := make([]Entry, len(item.entries))
@@ -94,6 +98,9 @@ func (c *Cloud115Backend) putCachedDir(cid string, entries []Entry, breadcrumbs 
 	defer c.cacheMu.Unlock()
 	if c.dirCache == nil {
 		c.dirCache = make(map[string]cachedDirListing)
+	}
+	if len(c.dirCache) >= 256 {
+		clear(c.dirCache) // bound growth on long-running scan-heavy processes
 	}
 	entriesCopy := make([]Entry, len(entries))
 	copy(entriesCopy, entries)
@@ -185,25 +192,52 @@ func (c *Cloud115Backend) doJSON(ctx context.Context, method, urlPath string, qu
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, &AdapterError{Code: "LOOM_LINK_READ_FAILED", Uncertain: write}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var eb linkP115ErrorBody
 		if jerr := json.Unmarshal(raw, &eb); jerr == nil && eb.Error.Code != "" {
+			unc := eb.Error.Uncertain
+			if isDefiniteRejectionCode(eb.Error.Code) {
+				unc = false // request was definitely not executed
+			} else if write && eb.Error.Code == "REQUEST_TIMEOUT" {
+				unc = true
+			}
 			return nil, &AdapterError{
 				Code:       eb.Error.Code,
 				Step:       eb.Error.Step,
 				RemoteCode: eb.Error.RemoteCode,
-				Uncertain:  eb.Error.Uncertain || write && eb.Error.Code == "REQUEST_TIMEOUT",
+				Uncertain:  unc,
+				Message:    eb.Error.Message,
 			}
 		}
+		// Undecodable HTTP errors: 4xx (except 429) are definite rejections.
+		unc := write && resp.StatusCode >= 500
 		return nil, &AdapterError{
 			Code:       fmt.Sprintf("LOOM_LINK_HTTP_%d", resp.StatusCode),
 			RemoteCode: resp.Status,
-			Uncertain:  write,
+			Uncertain:  unc,
 		}
 	}
 	return raw, nil
+}
+
+// isDefiniteRejectionCode reports validation/gate codes that prove the
+// operation never executed, so Uncertain must be false regardless of the
+// write flag. REMOTE_COOLDOWN is deliberately NOT in this list: when Loom
+// reports it after a partially-applied batch it arrives with Uncertain=true
+// and must be preserved.
+func isDefiniteRejectionCode(code string) bool {
+	switch code {
+	case "P115_NOT_CONNECTED", "LINK_DISABLED", "INVALID_LINK_SECRET", "INVALID_CONTENT_TYPE",
+		"INVALID_JSON", "INVALID_PRIORITY", "NAME_REQUIRED", "INVALID_MOVE_REQUEST",
+		"INVALID_RENAME_REQUEST", "INVALID_DELETE_REQUEST", "INVALID_OFFSET":
+		return true
+	}
+	return strings.HasPrefix(code, "INVALID_")
 }
 
 func normalizeCID(ref storage.BackendRef) string {
@@ -281,12 +315,17 @@ func (c *Cloud115Backend) listDir(ctx context.Context, dirRef storage.BackendRef
 			})
 		}
 		if page.NextOffset == nil {
-			break
+			c.putCachedDir(cid, out, breadcrumbs)
+			return out, breadcrumbs, nil
+		}
+		if *page.NextOffset <= offset {
+			return nil, nil, &AdapterError{Code: "PAGINATION_STUCK"}
 		}
 		offset = *page.NextOffset
 	}
-	c.putCachedDir(cid, out, breadcrumbs)
-	return out, breadcrumbs, nil
+	// Page cap exhausted while more remain: never report/cache a partial
+	// listing as if it were authoritative.
+	return nil, nil, &AdapterError{Code: "LISTING_INCOMPLETE"}
 }
 
 // ListDirWithBreadcrumbs lists a 115 directory at interactive priority (UI browsing).
@@ -362,6 +401,7 @@ func (c *Cloud115Backend) MoveRename(ctx context.Context, src storage.BackendRef
 	if dstCID == "" {
 		dstCID = src.ParentCID
 	}
+	moved := false
 	if dstCID != "" && dstCID != src.ParentCID {
 		if _, err := c.doJSON(ctx, http.MethodPost, "/api/v1/link/p115/move", nil, map[string]any{
 			"source_cid": src.ParentCID,
@@ -371,21 +411,41 @@ func (c *Cloud115Backend) MoveRename(ctx context.Context, src storage.BackendRef
 		}, true, 60*time.Second); err != nil {
 			return OpResult{}, err
 		}
+		moved = true
 	}
+	renamed := false
 	if dstName != "" {
 		if _, err := c.doJSON(ctx, http.MethodPost, "/api/v1/link/p115/rename", nil, map[string]any{
 			"source_cid": dstCID,
 			"renames":    map[string]string{src.FID: dstName},
 			"priority":   linkP115PriorityTask,
 		}, true, 60*time.Second); err != nil {
+			if moved {
+				// The file moved but kept its old name: invalidate both parent
+				// caches first (no stale reads of the moved file), then surface
+				// a partial uncertain result (journal intent records the dst).
+				c.InvalidateDirCache(src.ParentCID, dstCID)
+				return OpResult{}, &AdapterError{Code: "MOVE_RENAME_PARTIAL", Uncertain: true, Message: err.Error()}
+			}
 			return OpResult{}, err
 		}
+		renamed = true
 	}
 	c.InvalidateDirCache(src.ParentCID, dstCID)
 
 	actualName := dstName
 	remoteRenamed := false
-	if st, ok, err := c.Stat(ctx, storage.BackendRef{FID: src.FID, ParentCID: dstCID}); err == nil && ok {
+	st, ok, statErr := c.Stat(ctx, storage.BackendRef{FID: src.FID, ParentCID: dstCID})
+	if (statErr != nil || !ok) && (moved || renamed) {
+		// Don't fabricate Actual on a failed or empty readback after a
+		// mutating op (the file may be at dst under an unexpected name).
+		msg := "readback Stat returned not-found"
+		if statErr != nil {
+			msg = statErr.Error()
+		}
+		return OpResult{}, &AdapterError{Code: "READBACK_FAILED", Uncertain: true, Message: msg}
+	}
+	if statErr == nil && ok {
 		if dstName != "" && st.Name != dstName {
 			remoteRenamed = true
 		}
@@ -418,7 +478,7 @@ func (c *Cloud115Backend) DeleteEmptyDir(ctx context.Context, ref storage.Backen
 	if err := json.Unmarshal(raw, &page); err != nil {
 		return &AdapterError{Code: "INVALID_FILE_LIST"}
 	}
-	if len(page.Files) > 0 {
+	if len(page.Files) > 0 || page.NextOffset != nil {
 		return errors.New("DIR_NOT_EMPTY")
 	}
 	if _, err := c.doJSON(ctx, http.MethodPost, "/api/v1/link/p115/delete", nil, map[string]any{

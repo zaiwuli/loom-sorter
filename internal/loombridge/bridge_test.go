@@ -143,3 +143,24 @@ func TestBridgeReadOnlySyncAndDecrypt(t *testing.T) {
 		t.Fatalf("expected no reload when files unchanged")
 	}
 }
+
+func TestExtractDetailOutputRefSeparators(t *testing.T) {
+	cases := []struct {
+		name, detail, want string
+	}{
+		{"alias only", "本地 7z 解压完成，输出：media:/解压输出/2026-01-01/pkg", "media:/解压输出/2026-01-01/pkg"},
+		{"handoff suffix", "NAS 本地 7zz 解压完成，输出：media:/解压输出/pkg · 交接清单：01ABC", "media:/解压输出/pkg"},
+		{"original deleted note", "NAS 本地 7zz 解压完成（共 3 个文件），输出：media:/解压输出/pkg；已删除本地原包（3 个文件） · 交接清单：01ABC", "media:/解压输出/pkg"},
+		{"original archived note", "NAS 本地 7zz 解压完成，输出：work:/out/pkg；原包已移入原包留存（2 个文件）", "work:/out/pkg"},
+		{"comma and parens in name", "输出：media:/解压输出/合集（2024），上集/pkg", "media:/解压输出/合集（2024），上集/pkg"},
+		{"trailing period", "输出：media:/解压输出/pkg。", "media:/解压输出/pkg"},
+		{"no marker", "解压完成", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := extractDetailOutputRef(tc.detail); got != tc.want {
+				t.Fatalf("extractDetailOutputRef(%q) = %q, want %q", tc.detail, got, tc.want)
+			}
+		})
+	}
+}

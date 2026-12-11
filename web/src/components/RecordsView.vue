@@ -232,7 +232,7 @@ onMounted(loadAll)
             <div class="flex items-center gap-1.5 flex-wrap">
               <button v-if="selectedRun.status === 'running'" type="button" class="h-7 px-2.5 rounded-md border border-subtle bg-surface font-medium cursor-pointer" @click="controlRun(selectedRun.id, 'pause')">暂停</button>
               <button v-if="selectedRun.status === 'paused'" type="button" class="h-7 px-2.5 rounded-md bg-accent text-accent-fg font-semibold cursor-pointer" @click="controlRun(selectedRun.id, 'resume')">继续</button>
-              <button v-if="selectedRun.status === 'running' || selectedRun.status === 'paused'" type="button" class="h-7 px-2.5 rounded-md border border-red-500/30 text-red-600 font-medium cursor-pointer" @click="controlRun(selectedRun.id, 'cancel')">停止</button>
+              <button v-if="selectedRun.status === 'running' || selectedRun.status === 'paused'" type="button" class="h-7 px-2.5 rounded-md border border-red-500/30 text-red-600 font-medium cursor-pointer" @click="controlRun(selectedRun.id, 'abort')">停止</button>
               <button type="button" class="h-7 px-2.5 rounded-md border border-accent/35 bg-accent/10 text-accent font-semibold cursor-pointer" @click="buildRollback(selectedRun.id, false)">撤销整次整理</button>
             </div>
           </div>

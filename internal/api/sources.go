@@ -182,7 +182,9 @@ func (s *Server) handleHandoffWebhook(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer cancel()
-		_, _ = s.reconcileHandoffOnce(ctx, true)
+		// Webhook triggers respect the queue_only policy (force=false); only
+		// the explicit manual poll button forces scanning.
+		_, _ = s.reconcileHandoffOnce(ctx, false)
 	}()
 	writeJSON(w, http.StatusAccepted, map[string]any{"accepted": true})
 }
@@ -205,33 +207,73 @@ func (s *Server) handleLoomStatus(w http.ResponseWriter, r *http.Request) {
 // passes is executed immediately. Retryable failures (error/stale) are
 // re-offered by the next poll via their stored ManifestJS.
 func (s *Server) reconcileHandoffOnce(ctx context.Context, force bool) ([]storage.HandoffConsumed, error) {
-	pending, err := s.handoff.PollPendingManifests(ctx)
-	if err != nil {
-		return nil, err
+	// Singleflight: concurrent triggers (background loop, webhook, manual
+	// poll, link notify) coalesce into one follow-up round instead of
+	// scanning the same manifests in parallel and burning Loom budget.
+	if !s.reconcileMu.TryLock() {
+		s.reconcileAgain.Store(true)
+		if force {
+			s.reconcileForce.Store(true)
+		}
+		return nil, nil
 	}
+	defer s.reconcileMu.Unlock()
+	var all []storage.HandoffConsumed
+	curForce := force
+	for {
+		results, err := s.reconcileRound(ctx, curForce)
+		all = append(all, results...)
+		if err != nil {
+			return all, err
+		}
+		if !s.reconcileAgain.CompareAndSwap(true, false) {
+			return all, nil
+		}
+		// A manual (force) trigger that arrived mid-round must not be
+		// downgraded to a background round.
+		curForce = s.reconcileForce.Swap(false)
+	}
+}
+
+func (s *Server) reconcileRound(ctx context.Context, force bool) ([]storage.HandoffConsumed, error) {
 	cfg := s.loadHandoffConfig()
 	appSt := s.loadAppSettings()
 	linkCfg := s.loadLoomLinkConfig()
 	mode := linkCfg.OnNotifyMode
 	scanAllowed := force || mode == "auto_preview" || mode == "auto_safe"
+	// Manual polls (force) never auto-execute; only policy-driven runs do.
+	executeAllowed := !force && mode == "auto_safe" && linkCfg.AllowAutoExecute
 	var results []storage.HandoffConsumed
 
-	for _, m := range pending {
-		if st, exists := s.store.HandoffConsumedStatus(m.ManifestID); exists && st == "queued" && !scanAllowed {
-			continue
+	// Re-poll after a full discovery window so a backlog larger than one API
+	// fetch window drains within this invocation instead of starving.
+	for round := 0; ; round++ {
+		pending, err := s.handoff.PollPendingManifests(ctx, force)
+		if err != nil {
+			return results, err
 		}
-		rec := s.processHandoffManifest(ctx, m, cfg, appSt, linkCfg, scanAllowed)
-		if rec != nil {
-			results = append(results, *rec)
+		for _, m := range pending {
+			if st, exists := s.store.HandoffConsumedStatus(m.ManifestID); exists && st == "queued" && !scanAllowed {
+				continue
+			}
+			rec := s.processHandoffManifest(ctx, m, cfg, appSt, linkCfg, scanAllowed, executeAllowed)
+			if rec != nil {
+				results = append(results, *rec)
+			}
 		}
+		if len(pending) < 5000 || round >= 2 {
+			return results, nil
+		}
+		force = false
 	}
-	return results, nil
 }
 
 // processHandoffManifest handles one manifest end to end and persists its
 // consumed record. It returns nil when the manifest stays queued with no
 // state change worth reporting to the caller.
-func (s *Server) processHandoffManifest(ctx context.Context, m handoff.Manifest, cfg handoff.Config, appSt AppSettings, linkCfg LoomLinkConfig, scanAllowed bool) *storage.HandoffConsumed {
+const handoffMaxAttempts = 5
+
+func (s *Server) processHandoffManifest(ctx context.Context, m handoff.Manifest, cfg handoff.Config, appSt AppSettings, linkCfg LoomLinkConfig, scanAllowed, executeAllowed bool) *storage.HandoffConsumed {
 	rawJS, _ := json.Marshal(m)
 	rec := storage.HandoffConsumed{
 		ManifestID: m.ManifestID,
@@ -239,12 +281,51 @@ func (s *Server) processHandoffManifest(ctx context.Context, m handoff.Manifest,
 		OutputRef:  m.Output.Ref,
 		ManifestJS: string(rawJS),
 	}
+	// Carry forward attempts / resumable scan job from any previous attempt.
+	prevAttempts := 0
+	if prev, ok := s.store.GetHandoffConsumed(m.ManifestID); ok {
+		prevAttempts = prev.Attempts
+		rec.Attempts = prev.Attempts
+		rec.ScanJobID = prev.ScanJobID
+	}
 	save := func() *storage.HandoffConsumed {
 		rec.LoomTaskID = m.TaskID
 		rec.Title = m.Source.Name
 		rec.ErrorMessage = rec.Detail
-		_ = s.store.SaveHandoffConsumed(rec)
+		if err := s.store.SaveHandoffConsumed(rec); err != nil {
+			s.logEvent("error", "handoff", fmt.Sprintf("保存交接清单记录失败 (%s): %v", m.ManifestID, err))
+		}
 		return &rec
+	}
+	// fail records a retryable failure with attempt counting, exponential
+	// backoff, and quarantine (dead-letter) after handoffMaxAttempts.
+	fail := func(status, detail string) *storage.HandoffConsumed {
+		rec.Attempts = prevAttempts + 1
+		if rec.Attempts >= handoffMaxAttempts {
+			rec.Status = "quarantined"
+			rec.Detail = detail + "（已达最大重试次数，转入隔离不再重试）"
+			rec.NextRetryUnix = 0
+			s.notifyViaLoomAsync(loomNotifyPayload{
+				Event: "manifest_quarantined",
+				Level: "warn",
+				Title: "毒丸清单已隔离",
+				Fields: []loomNotifyField{
+					{Label: "任务ID", Value: strings.TrimSpace(m.TaskID), Code: true},
+					{Label: "清单ID", Value: m.ManifestID, Code: true},
+					{Label: "原因", Value: detail},
+				},
+				TaskID: func() int64 { id, _ := strconv.ParseInt(strings.TrimSpace(m.TaskID), 10, 64); return id }(),
+			})
+		} else {
+			rec.Status = status
+			rec.Detail = detail
+			delayMin := int64(1) << min(rec.Attempts, 6)
+			if delayMin > 60 {
+				delayMin = 60
+			}
+			rec.NextRetryUnix = time.Now().Unix() + delayMin*60
+		}
+		return save()
 	}
 	if err := handoff.ValidateManifest(m); err != nil {
 		rec.Status = "ignored"
@@ -264,19 +345,17 @@ func (s *Server) processHandoffManifest(ctx context.Context, m handoff.Manifest,
 		// H-02: Verify existence & summary match before scanning
 		ok, why := handoff.VerifyLocalSummary(resolved, m.Summary)
 		if !ok {
-			rec.Status = "stale"
-			rec.Detail = why
-			return save()
+			return fail("stale", why)
 		}
 		rootRef = resolved
 	} else {
 		if m.Output.CID == nil || *m.Output.CID == "" {
-			rec.Status = "stale"
-			rec.Detail = "missing output.cid for p115 handoff"
-			return save()
+			return fail("stale", "missing output.cid for p115 handoff")
 		}
 		rootRef = *m.Output.CID
-		libRoot = appSt.P115LibraryRootCID
+		// Resolve through effectiveLibraryRoot so HTTP-only deployments use
+		// the link-cached cloud root instead of the whole-drive "0".
+		libRoot, _ = s.effectiveLibraryRoot(m.Backend)
 	}
 
 	// queue_only policy: record into the inbox without any cloud/local scanning.
@@ -289,14 +368,8 @@ func (s *Server) processHandoffManifest(ctx context.Context, m handoff.Manifest,
 
 	be, err := s.backendFor(m.Backend)
 	if err != nil {
-		rec.Status = "error"
-		rec.Detail = err.Error()
-		return save()
+		return fail("error", err.Error())
 	}
-
-	// Per-manifest budget so one large archive cannot starve the rest of the batch.
-	mctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
-	defer cancel()
 
 	rs, _, _ := s.currentRuleSet()
 	opts := scanner.StartOptions{
@@ -305,32 +378,50 @@ func (s *Server) processHandoffManifest(ctx context.Context, m handoff.Manifest,
 		MaxDirs:         80,
 		MaxItems:        1500,
 		ComputeLocalSHA: m.Backend == "local",
+		LockedDirRefs:   s.activeLockedRefs(ctx, m.Backend),
 	}
-	job, snap, err := s.scanner.RunScan(mctx, be, rs, opts, "")
 	// Resume past truncation (dirs/items/time) instead of planning on a partial
-	// snapshot: a truncated scan silently covering only part of a large archive
-	// produced incomplete plans that looked successful.
+	// snapshot. The scan job ID is persisted on the consumed record, so a
+	// retry after a timeout resumes from saved cursor progress instead of
+	// restarting (and re-burning Loom budget) from scratch. Each pass is
+	// bounded by the scanner's own time budget; there is no total cap here.
+	resumeJobID := rec.ScanJobID
+	job, snap, err := s.scanner.RunScan(ctx, be, rs, opts, resumeJobID)
+	var snapIDs []string
+	if snap.ID != "" {
+		snapIDs = append(snapIDs, snap.ID)
+	}
 	for pass := 0; err == nil && job.Truncated && pass < 30; pass++ {
-		opts.MaxItems = 1500 * (pass + 2)
-		opts.MaxDirs = 80 * (pass + 2)
-		job, snap, err = s.scanner.RunScan(mctx, be, rs, opts, job.ID)
+		// Scanner resume only ever *raises* stored caps, so derive each pass's
+		// budget from the job's current caps: cross-poll resumes (pass counter
+		// reset) still progress instead of spinning at the previous ceiling.
+		opts.MaxItems = max(opts.MaxItems, job.MaxItems) + 1500
+		opts.MaxDirs = max(opts.MaxDirs, job.MaxDirs) + 80
+		job, snap, err = s.scanner.RunScan(ctx, be, rs, opts, job.ID)
+		if snap.ID != "" {
+			snapIDs = append(snapIDs, snap.ID)
+		}
+	}
+	if job.ID != "" {
+		rec.ScanJobID = job.ID
+	}
+	// Prune intermediate resume snapshots, keeping only the latest (the one
+	// the scan job points at) to avoid unbounded snapshot growth.
+	for _, sid := range snapIDs {
+		if sid != job.SnapshotID && sid != snap.ID {
+			_ = s.store.DeleteSnapshot(sid)
+		}
 	}
 	if err != nil {
-		rec.Status = "error"
-		rec.Detail = "scan failed: " + err.Error()
-		return save()
+		return fail("error", "scan failed: "+err.Error())
 	}
 	if !snap.Complete {
-		rec.Status = "error"
-		rec.Detail = fmt.Sprintf("scan_truncated: %s（扫描未完整，未建计划，将在下次同步重试）", job.TruncateReason)
-		return save()
+		return fail("error", fmt.Sprintf("scan_truncated: %s（扫描未完整，未建计划，将在下次同步重试并续扫）", job.TruncateReason))
 	}
 
-	built, autoSafe, _, err := s.buildLivePlan(mctx, snap, libRoot, nil)
+	built, autoSafe, _, err := s.buildLivePlan(ctx, snap, libRoot, nil)
 	if err != nil {
-		rec.Status = "error"
-		rec.Detail = "build plan failed: " + err.Error()
-		return save()
+		return fail("error", "build plan failed: "+err.Error())
 	}
 	plan := built.Plan
 	rec.PlanID = plan.ID
@@ -338,45 +429,49 @@ func (s *Server) processHandoffManifest(ctx context.Context, m handoff.Manifest,
 	// auto_safe: execute immediately when the standing opt-in allows it and the
 	// plan contains only auto-safe operations. This is the one place link-driven
 	// execution happens now (previously a second scanner/planner path in the
-	// link notify handler duplicated this work).
-	if linkCfg.OnNotifyMode == "auto_safe" && linkCfg.AllowAutoExecute && autoSafe && len(plan.Operations) > 0 {
+	// link notify handler duplicated this work). Manual (force) polls never
+	// auto-execute: they always land as drafts.
+	if executeAllowed && autoSafe && len(plan.Operations) > 0 {
 		plan.Status = "approved"
 		plan.ApprovedBy = "loom_link_auto_safe"
 		plan.ApprovedAt = id.NowUTC()
 		if err := s.store.SavePlan(plan); err != nil {
-			rec.Status = "error"
-			rec.Detail = "save plan failed: " + err.Error()
+			return fail("error", "save plan failed: "+err.Error())
+		}
+		be2, beErr := s.backendFor(plan.Backend)
+		if beErr != nil {
+			rec.Status = "partial"
+			rec.Detail = "自动执行失败（后端不可用），计划已生成待人工确认：" + beErr.Error()
 			return save()
 		}
-		if be2, err := s.backendFor(plan.Backend); err == nil {
-			execCtx, execCancel := context.WithTimeout(context.Background(), 10*time.Minute)
-			_, execErr := s.exec.Execute(execCtx, plan, be2)
-			execCancel()
-			if execErr == nil {
-				rec.Status = "accepted"
-				rec.Detail = "已按 auto_safe 自动执行整理"
-				if taskID, perr := strconv.ParseInt(strings.TrimSpace(m.TaskID), 10, 64); perr == nil && taskID > 0 {
-					_ = s.saveLoomTaskState(fmt.Sprintf("%d", taskID), loomTaskSortState{SortStatus: "sorted", LastPlanID: plan.ID})
-					s.notifyLoomTaskSorted(taskID, plan.ID)
-				}
-				s.bus.Publish("handoff.consumed", rec)
-				return save()
+		execCtx, execCancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		run, execErr := s.exec.Execute(execCtx, plan, be2)
+		execCancel()
+		// Execute returns (run, nil) for partial/aborted runs too — only a
+		// clean completed run counts as sorted (and gets reported to Loom).
+		if execErr == nil && run.Status == "completed" && run.Counters.Failed == 0 {
+			rec.Status = "accepted"
+			rec.Detail = "已按 auto_safe 自动执行整理"
+			if taskID, perr := strconv.ParseInt(strings.TrimSpace(m.TaskID), 10, 64); perr == nil && taskID > 0 {
+				_ = s.saveLoomTaskState(fmt.Sprintf("%d", taskID), loomTaskSortState{SortStatus: "sorted", LastPlanID: plan.ID})
+				s.notifyLoomTaskSorted(taskID, plan.ID)
 			}
-			rec.Detail = "自动执行失败，计划已生成待人工确认：" + execErr.Error()
-		} else {
-			rec.Detail = "自动执行失败（后端不可用），计划已生成待人工确认：" + err.Error()
+			s.bus.Publish("handoff.consumed", rec)
+			return save()
 		}
-		rec.Status = "accepted"
-		_ = s.store.SavePlan(plan)
+		rec.Status = "partial"
+		if execErr != nil {
+			rec.Detail = "自动执行失败，计划部分执行待人工确认：" + execErr.Error()
+		} else {
+			rec.Detail = fmt.Sprintf("自动执行未完全成功（run=%s failed=%d skipped=%d），计划待人工确认", run.Status, run.Counters.Failed, run.Counters.Skipped)
+		}
 		return save()
 	}
 
 	// H-03 default: draft Plan for review only.
 	plan.Status = "draft"
 	if err := s.store.SavePlan(plan); err != nil {
-		rec.Status = "error"
-		rec.Detail = "save plan failed: " + err.Error()
-		return save()
+		return fail("error", "save plan failed: "+err.Error())
 	}
 	rec.Status = "accepted"
 	rec.Detail = "已生成待审阅计划草稿"
