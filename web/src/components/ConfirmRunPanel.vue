@@ -112,11 +112,11 @@ async function runNow() {
     <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs">
       <div class="rounded-xl border border-subtle bg-subtle/40 p-3">
         <div class="text-ink-muted">移动/归类</div>
-        <div class="text-lg font-mono font-semibold text-ink mt-0.5">{{ stats.move_count || 0 }}</div>
+        <div class="text-lg font-mono font-semibold text-ink mt-0.5">{{ stats.safe_move_ops || ((stats.by_op_type?.move || 0) + (stats.by_op_type?.move_rename || 0)) }}</div>
       </div>
       <div class="rounded-xl border border-subtle bg-subtle/40 p-3">
         <div class="text-ink-muted">重命名</div>
-        <div class="text-lg font-mono font-semibold text-ink mt-0.5">{{ stats.rename_count || 0 }}</div>
+        <div class="text-lg font-mono font-semibold text-ink mt-0.5">{{ (stats.by_op_type?.rename || 0) + (stats.by_op_type?.move_rename || 0) }}</div>
       </div>
       <div class="rounded-xl border border-subtle bg-subtle/40 p-3">
         <div class="text-ink-muted">移入回收站</div>

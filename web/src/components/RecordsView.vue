@@ -215,7 +215,7 @@ onMounted(loadAll)
             </span>
           </div>
           <div class="flex items-center justify-between text-ink-muted font-mono">
-            <span>成功 {{ r.succeeded_ops || 0 }} / 失败 {{ r.failed_ops || 0 }} / 共 {{ r.total_ops || 0 }}</span>
+            <span>成功 {{ r.counters?.applied || 0 }} / 失败 {{ r.counters?.failed || 0 }} / 共 {{ r.counters?.total || 0 }}</span>
             <span>{{ fmtTime(r.started_at) }}</span>
           </div>
         </div>
@@ -240,8 +240,8 @@ onMounted(loadAll)
           <div class="divide-y divide-[var(--border-subtle)] max-h-[52vh] overflow-y-auto loom-scroll">
             <div v-for="j in journal" :key="j.seq" class="py-2 flex items-center justify-between gap-2">
               <div class="min-w-0">
-                <span class="font-medium text-ink">[{{ OP_CN[j.op_type] || j.op_type }}]</span>
-                <span class="ml-1.5 font-mono text-ink-secondary break-all">{{ j.after?.name || j.before?.name || j.seq }}</span>
+                <span class="font-medium text-ink">[{{ OP_CN[j.op] || j.op }}]</span>
+                <span class="ml-1.5 font-mono text-ink-secondary break-all">{{ j.actual?.name || j.dst?.name || j.src?.name || j.seq }}</span>
               </div>
               <span class="shrink-0 font-medium" :class="j.phase === 'applied' ? 'text-emerald-600' : j.phase === 'failed' ? 'text-red-600' : 'text-ink-muted'">
                 {{ j.phase === 'applied' ? '成功' : j.phase === 'failed' ? '失败' : '跳过' }}

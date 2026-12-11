@@ -398,7 +398,7 @@ onUnmounted(() => {
             {{ activeRun.status === 'running' ? '正在执行整理' : '整理已暂停' }}
           </span>
           <span class="font-mono text-ink-secondary">
-            成功 {{ activeRun.succeeded_ops || 0 }} / 失败 {{ activeRun.failed_ops || 0 }} / 共 {{ activeRun.total_ops || 0 }}
+            成功 {{ activeRun.counters?.applied || 0 }} / 失败 {{ activeRun.counters?.failed || 0 }} / 共 {{ activeRun.counters?.total || 0 }}
           </span>
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
