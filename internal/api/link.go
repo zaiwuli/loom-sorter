@@ -270,13 +270,13 @@ func (s *Server) handleGetLink(w http.ResponseWriter, _ *http.Request) {
 // handleSaveLink saves Loom direct-link configuration.
 func (s *Server) handleSaveLink(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Enabled          *bool  `json:"enabled"`
-		LoomURL          string `json:"loom_url"`
-		SelfURL          string `json:"self_url"`
-		Secret           string `json:"secret"`
-		ClearSecret      bool   `json:"clear_secret"`
-		OnNotifyMode     string `json:"on_notify_mode"`
-		AllowAutoExecute *bool  `json:"allow_auto_execute"`
+		Enabled          *bool   `json:"enabled"`
+		LoomURL          *string `json:"loom_url"`
+		SelfURL          string  `json:"self_url"`
+		Secret           string  `json:"secret"`
+		ClearSecret      bool    `json:"clear_secret"`
+		OnNotifyMode     string  `json:"on_notify_mode"`
+		AllowAutoExecute *bool   `json:"allow_auto_execute"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
@@ -284,8 +284,8 @@ func (s *Server) handleSaveLink(w http.ResponseWriter, r *http.Request) {
 	}
 	// Pre-validate/normalize/seal outside the lock; apply atomically inside it.
 	var normLoomURL, normSelfURL *string
-	if strings.TrimSpace(body.LoomURL) != "" || body.Enabled != nil {
-		u, err := normalizeHTTPURL(body.LoomURL)
+	if body.LoomURL != nil {
+		u, err := normalizeHTTPURL(*body.LoomURL)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, "INVALID_URL", err.Error())
 			return
@@ -864,6 +864,17 @@ func (s *Server) pullTasksFromLoomHTTP(ctx context.Context, cfg LoomLinkConfig) 
 		s.upsertLinkedLoomTasks(res.Items...)
 	}
 	return len(res.Items)
+}
+
+func (s *Server) markLoomTaskSorted(taskID int64, planID string) {
+	if taskID <= 0 {
+		return
+	}
+	_ = s.saveLoomTaskState(fmt.Sprintf("%d", taskID), loomTaskSortState{
+		SortStatus: "sorted",
+		LastPlanID: planID,
+	})
+	s.notifyLoomTaskSorted(taskID, planID)
 }
 
 // notifyLoomTaskSorted tells Loom that a task has been organized by Sorter.
