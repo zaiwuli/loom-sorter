@@ -90,6 +90,14 @@ type BackendRef struct {
 	PickCode  string `json:"pickcode,omitempty"`
 }
 
+// RefString returns a canonical string identifier for a BackendRef.
+func (r BackendRef) RefString() string {
+	if r.FID != "" {
+		return "fid:" + r.FID
+	}
+	return r.Path
+}
+
 // ItemFlags holds boolean classification flags discovered during scanning.
 type ItemFlags struct {
 	Hidden    bool `json:"hidden,omitempty"`

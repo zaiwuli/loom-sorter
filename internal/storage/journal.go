@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/zaiwuli/loom-sorter/internal/id"
 )
@@ -166,34 +165,4 @@ func LatestJournalBySeq(entries []JournalEntry) []JournalEntry {
 		out = append(out, bySeq[seq])
 	}
 	return out
-}
-
-// PruneOldJournals enforces S-RB-06: retain at least 30 runs OR 90 days (whichever is longer).
-func (s *Store) PruneOldJournals(minKeepRuns int, minKeepDays int) (int, error) {
-	if minKeepRuns < 30 {
-		minKeepRuns = 30
-	}
-	if minKeepDays < 90 {
-		minKeepDays = 90
-	}
-	runs, err := s.ListRuns(500)
-	if err != nil || len(runs) <= minKeepRuns {
-		return 0, err
-	}
-	cutoff := time.Now().UTC().AddDate(0, 0, -minKeepDays)
-	pruned := 0
-	for i := minKeepRuns; i < len(runs); i++ {
-		r := runs[i]
-		ts, err := time.Parse(time.RFC3339Nano, r.StartedAt)
-		if err != nil || !ts.Before(cutoff) {
-			continue
-		}
-		_ = os.Remove(s.JournalPath(r.ID))
-		s.writeMu.Lock()
-		_, _ = s.writeDB.Exec(`DELETE FROM journal_entries WHERE run_id = ?`, r.ID)
-		_, _ = s.writeDB.Exec(`DELETE FROM runs WHERE id = ?`, r.ID)
-		s.writeMu.Unlock()
-		pruned++
-	}
-	return pruned, nil
 }

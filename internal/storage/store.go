@@ -97,12 +97,6 @@ func (s *Store) Close() error {
 // DataDir returns the configured data directory path.
 func (s *Store) DataDir() string { return s.dataDir }
 
-// WriteDB returns the serialized writer DB (internal use).
-func (s *Store) WriteDB() *sql.DB { return s.writeDB }
-
-// ReadDB returns the concurrent reader DB (internal use).
-func (s *Store) ReadDB() *sql.DB { return s.readDB }
-
 func loadOrCreateKey(dataDir, envKey string) ([]byte, error) {
 	if strings.TrimSpace(envKey) != "" {
 		sum := sha256.Sum256([]byte(envKey))
@@ -200,14 +194,6 @@ func (s *Store) SetKV(key, val string) error {
 		 ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
 		key, val, id.NowUTC(),
 	)
-	return err
-}
-
-// DeleteKV removes a key from kv_settings.
-func (s *Store) DeleteKV(key string) error {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	_, err := s.writeDB.Exec(`DELETE FROM kv_settings WHERE key = ?`, key)
 	return err
 }
 
