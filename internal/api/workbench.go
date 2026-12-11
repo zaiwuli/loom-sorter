@@ -94,22 +94,41 @@ func (s *Server) folderPolicyMap(backend string) map[string]string {
 
 func (s *Server) activeLockedRefs(ctx context.Context, backend string) map[string]bool {
 	locked := map[string]bool{}
-	if backend != "p115" {
+	if backend == "local" {
+		if s.bridge != nil {
+			for _, t := range s.bridge.State().ActiveTasks {
+				if t.ResolvedBackend == "local" && t.ResolvedRef != "" {
+					locked[t.ResolvedRef] = true
+				}
+			}
+		}
 		return locked
 	}
+	cids := map[string]bool{}
 	if s.bridge != nil {
 		st := s.bridge.State()
 		for _, cid := range st.ActiveLockedCIDs {
-			locked[cid] = true
+			cids[cid] = true
 		}
 	}
 	if st, err := s.handoff.FetchLoomStatus(ctx); err == nil && st != nil {
 		for _, cid := range st.P115.ActiveOfflineCIDs {
-			locked[cid] = true
+			cids[cid] = true
 		}
 	}
 	for _, cid := range s.fetchLinkedLoomLocks(ctx) {
-		locked[cid] = true
+		cids[cid] = true
+	}
+	if backend == "p115" {
+		return cids
+	}
+	if backend == "cd2" && len(cids) > 0 {
+		cidCache := s.loadCIDPathCache()
+		for cid := range cids {
+			if p, ok := cidCache[cid]; ok && p != "" {
+				locked[p] = true
+			}
+		}
 	}
 	return locked
 }
@@ -302,7 +321,7 @@ func (s *Server) handleListLoomTasks(w http.ResponseWriter, r *http.Request) {
 		if cd2Connected && t.ResolvedBackend != "local" {
 			cd2Path, cd2Exact = s.resolveLoomTaskCD2Static(t, effMeta, cd2St, cidCache)
 		}
-		canSort := t.Status == "done" && (t.ResolvedBackend == "local" || p115Connected || cd2Connected)
+		canSort := t.Status == "done" && ((t.ResolvedBackend == "local" && t.ResolvedRef != "") || (t.ResolvedBackend != "local" && (cd2Path != "" || (t.ResolvedRef != "" && (p115Connected || cd2Connected)))))
 		switch t.Status {
 		case "running", "queued", "paused":
 			stats["active"]++
@@ -894,8 +913,8 @@ func (s *Server) handleWorkbenchExecute(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusPreconditionRequired, "DESTRUCTIVE_CONFIRM_REQUIRED", "请显式确认破坏性操作类别: "+strings.Join(needed, ", "))
 		return
 	}
-	if len(plan.Operations) > 500 && !body.ConfirmLargeBatch {
-		writeErr(w, http.StatusPreconditionRequired, "LARGE_BATCH_CONFIRM_REQUIRED", fmt.Sprintf("本次计划包含 %d 项操作，请勾选大批量确认", len(plan.Operations)))
+	if (len(plan.Operations) > 500 || plan.Stats.TrashCount > 50) && !body.ConfirmLargeBatch {
+		writeErr(w, http.StatusPreconditionRequired, "LARGE_BATCH_CONFIRM_REQUIRED", fmt.Sprintf("本次计划包含 %d 项操作（移入回收区 %d 项），请勾选大批量确认", len(plan.Operations), plan.Stats.TrashCount))
 		return
 	}
 
