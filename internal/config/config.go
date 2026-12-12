@@ -68,11 +68,11 @@ func Load() Config {
 
 	workDir := firstEnv("SORTER_WORK_DIR", "LOOM_WORK_DIR", "ZHIJI_WORK_DIR")
 	if workDir == "" {
-		workDir = "/work"
+		workDir = "/loom/.loom-work"
 	}
 	mediaRoot := firstEnv("SORTER_MEDIA_ROOT", "LOOM_MEDIA_ROOT", "ZHIJI_MEDIA_ROOT")
 	if mediaRoot == "" {
-		mediaRoot = "/media"
+		mediaRoot = "/loom"
 	}
 	handoffDir := strings.TrimSpace(os.Getenv("SORTER_HANDOFF_DIR"))
 	if handoffDir == "" {
