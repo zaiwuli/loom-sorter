@@ -5,6 +5,7 @@ import PluginIcon from './PluginIcon.vue'
 import ToggleSwitch from './ToggleSwitch.vue'
 import TreeOfflineDrawer from './TreeOfflineDrawer.vue'
 import DateFoldDrawer from './DateFoldDrawer.vue'
+import { copyText as writeClipboard } from '../utils/clipboard'
 
 const props = defineProps({
   overview: { type: Object, default: () => ({}) }
@@ -503,10 +504,10 @@ async function deleteToken(id) {
 }
 
 async function copyText(text) {
-  try {
-    await navigator.clipboard.writeText(text)
+  const ok = await writeClipboard(text)
+  if (ok) {
     emit('toast', '已复制到剪贴板')
-  } catch {
+  } else {
     emit('toast', '复制失败，请手动复制', 'error')
   }
 }
