@@ -106,6 +106,43 @@ func TestBridgeReadOnlySync(t *testing.T) {
 	}
 }
 
+func TestBridgeDefaultLocalRoots(t *testing.T) {
+	dir := t.TempDir()
+	db, err := sql.Open("sqlite", filepath.Join(dir, "loom.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`
+		CREATE TABLE kv_settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at INTEGER NOT NULL);
+		CREATE TABLE tasks (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			kind TEXT NOT NULL,
+			source_uri TEXT NOT NULL DEFAULT '',
+			identity TEXT NOT NULL DEFAULT '',
+			title TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL,
+			stage TEXT NOT NULL DEFAULT '',
+			detail TEXT NOT NULL DEFAULT '',
+			target_cid TEXT NOT NULL DEFAULT '0',
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL
+		);
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Before Loom's path center has saved anything, the bridge must expose the
+	// image defaults so Sorter resolves the same /loom tree as Loom.
+	st := New(dir, nil).SyncNow(context.Background())
+	if !st.Available {
+		t.Fatalf("expected Available=true, err=%s", st.Error)
+	}
+	if st.LocalMediaRoot != "/loom" || st.LocalWorkDir != "/loom/.loom-work" {
+		t.Fatalf("unexpected default local roots: media=%q work=%q", st.LocalMediaRoot, st.LocalWorkDir)
+	}
+}
+
 func TestExtractDetailOutputRefSeparators(t *testing.T) {
 	cases := []struct {
 		name, detail, want string

@@ -12,10 +12,10 @@ services:
       - PGID=1000
       - SORTER_LISTEN=:5657
       - SORTER_DATA_DIR=/data
-      - SORTER_MEDIA_ROOT=/media
-      - SORTER_WORK_DIR=/work
-      # Optional: override handoff dir (auto-discovers /work/.loom-handoff or /data/handoff when unset)
-      # - SORTER_HANDOFF_DIR=/work/.loom-handoff
+      - SORTER_MEDIA_ROOT=/loom
+      - SORTER_WORK_DIR=/loom/.loom-work
+      # Optional: override handoff dir (auto-discovers /loom/.loom-work/.loom-handoff or /data/handoff when unset)
+      # - SORTER_HANDOFF_DIR=/loom/.loom-work/.loom-handoff
       # Optional: cross-host or circuit coordination with Loom v2
       # - SORTER_LOOM_URL=http://loom:5656
       # - SORTER_LOOM_TOKEN=
@@ -25,7 +25,7 @@ services:
       # Share Loom's /data directory directly: Sorter isolates its own DB & secret.key into /data/sorter/
       # and hot-syncs CIDs, local paths, circuit state & tasks read-only from /data/loom.db
       - ./data:/data
-      # Share the same /media volume as Loom (or mount your NAS media library directly)
-      - /path/to/media:/media
-      # Optional read-only mount of Loom's handoff directory when Loom uses /work
-      # - /path/to/loom-work/.loom-handoff:/work/.loom-handoff:ro
+      # Share the same /loom volume as Loom (or mount your NAS media library directly)
+      - /path/to/media:/loom
+      # Optional read-only mount of Loom's handoff directory
+      # - /path/to/loom-work/.loom-handoff:/loom/.loom-work/.loom-handoff:ro

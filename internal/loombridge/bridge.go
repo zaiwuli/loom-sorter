@@ -244,10 +244,10 @@ func (b *Bridge) readOnce(ctx context.Context) State {
 		st.LocalExtractOutput = strings.TrimSpace(localCfg.ExtractOutput)
 	}
 	if st.LocalMediaRoot == "" {
-		st.LocalMediaRoot = "/media"
+		st.LocalMediaRoot = "/loom"
 	}
 	if st.LocalWorkDir == "" {
-		st.LocalWorkDir = "/work"
+		st.LocalWorkDir = "/loom/.loom-work"
 	}
 
 	var circ struct {

@@ -29,14 +29,14 @@ COPY scripts/entrypoint.sh /usr/local/bin/loom-sorter-entrypoint.sh
 RUN chmod +x /usr/local/bin/loom-sorter-entrypoint.sh
 ENV SORTER_LISTEN=":5657" \
     SORTER_DATA_DIR="/data" \
-    SORTER_MEDIA_ROOT="/media" \
-    SORTER_WORK_DIR="/work" \
+    SORTER_MEDIA_ROOT="/loom" \
+    SORTER_WORK_DIR="/loom/.loom-work" \
     SORTER_VERSION=${VERSION} \
     PUID=1000 \
     PGID=1000 \
     GOMEMLIMIT=256MiB \
     GOGC=50
-VOLUME ["/data", "/media"]
+VOLUME ["/data", "/loom"]
 EXPOSE 5657
 HEALTHCHECK --interval=30s --timeout=10s --retries=3 CMD PORT="${SORTER_LISTEN##*:}"; wget -qO- "http://localhost:${PORT:-5657}/api/v1/health" >/dev/null || exit 1
 ENTRYPOINT ["/usr/local/bin/loom-sorter-entrypoint.sh"]
