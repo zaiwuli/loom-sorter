@@ -130,11 +130,26 @@ func TestLoomTaskMarkedSortedOnlyAfterSuccessfulExecute(t *testing.T) {
 	}
 	_ = json.Unmarshal(planPrev.Body.Bytes(), &planResp)
 
-	// Make libRoot read-only so execution fails and pauses; a short context timeout unblocks WaitIfPausedCtx.
-	if err := os.Chmod(libRoot, 0o555); err != nil {
+	// Block the destination root with a regular file so the move deterministically
+	// fails on every platform. os.Chmod is a no-op for permission checks on Windows,
+	// which made this test pass/fail depending on the OS.
+	blockedRoot := libRoot + "-blocked-dir"
+	if err := os.Rename(libRoot, blockedRoot); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(libRoot, 0o755) })
+	if err := os.WriteFile(libRoot, []byte("blocked"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	restored := false
+	restoreRoot := func() {
+		if restored {
+			return
+		}
+		restored = true
+		_ = os.Remove(libRoot)
+		_ = os.Rename(blockedRoot, libRoot)
+	}
+	t.Cleanup(restoreRoot)
 
 	doReqTimeout := func(target string, payload any) *httptest.ResponseRecorder {
 		raw, _ := json.Marshal(payload)
@@ -177,10 +192,8 @@ func TestLoomTaskMarkedSortedOnlyAfterSuccessfulExecute(t *testing.T) {
 		t.Fatalf("task 702 must NOT be marked sorted when workbench execution failed, got %+v", st)
 	}
 
-	// Restore writable libRoot and run workbench execute -> should succeed and mark task 703 sorted.
-	if err := os.Chmod(libRoot, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	// Restore a usable libRoot and run workbench execute -> should succeed and mark task 703 sorted.
+	restoreRoot()
 	prevOK := doReq(t, h, http.MethodPost, "/api/v1/workbench/preview", map[string]any{
 		"backend":      "local",
 		"root_ref":     inbox,

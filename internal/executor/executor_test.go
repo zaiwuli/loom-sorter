@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -272,6 +273,11 @@ func (m *mapLocalBackend) ListDir(_ context.Context, _ storage.BackendRef) ([]ad
 }
 func (m *mapLocalBackend) Stat(_ context.Context, ref storage.BackendRef) (adapter.Entry, bool, error) {
 	e, ok := m.files[ref.Path]
+	if !ok {
+		// Recovery joins local dst refs with filepath.Join (backslashes on
+		// Windows); the fixture keys are slash-based so normalize both ways.
+		e, ok = m.files[filepath.ToSlash(ref.Path)]
+	}
 	return e, ok, nil
 }
 func (m *mapLocalBackend) EnsureDir(_ context.Context, root storage.BackendRef, _ string) (storage.BackendRef, error) {

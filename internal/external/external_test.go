@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"io"
+	"path/filepath"
 	"strings"
 	"testing"
 	"unicode/utf16"
@@ -130,9 +131,9 @@ func TestImportProposalInPlaceRename(t *testing.T) {
 		{
 			name:       "local",
 			backend:    "local",
-			libRoot:    "/lib",
-			itemRef:    storage.BackendRef{Path: "/lib/sub/old.mp4"},
-			wantParent: storage.BackendRef{Path: "/lib/sub"},
+			libRoot:    filepath.FromSlash("/lib"),
+			itemRef:    storage.BackendRef{Path: filepath.FromSlash("/lib/sub/old.mp4")},
+			wantParent: storage.BackendRef{Path: filepath.FromSlash("/lib/sub")},
 		},
 		{
 			name:       "cd2",
