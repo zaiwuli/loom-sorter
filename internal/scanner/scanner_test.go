@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/zaiwuli/loom-sorter/internal/adapter"
@@ -9,7 +10,11 @@ import (
 )
 
 type fakeScanBackend struct {
-	dirs map[string][]adapter.Entry
+	dirs       map[string][]adapter.Entry
+	blockHash  bool
+	hashCalls  int
+	cancelHash bool
+	cancel     context.CancelFunc
 }
 
 func (f *fakeScanBackend) Kind() string { return "local" }
@@ -30,7 +35,16 @@ func (f *fakeScanBackend) MoveRename(_ context.Context, _, _ storage.BackendRef,
 }
 func (f *fakeScanBackend) DeleteEmptyDir(_ context.Context, _ storage.BackendRef) error { return nil }
 func (f *fakeScanBackend) Purge(_ context.Context, _ storage.BackendRef) error          { return nil }
-func (f *fakeScanBackend) ComputeSHA1(_ context.Context, _ storage.BackendRef) (string, error) {
+func (f *fakeScanBackend) ComputeSHA1(ctx context.Context, _ storage.BackendRef) (string, error) {
+	f.hashCalls++
+	if f.cancelHash && f.cancel != nil {
+		f.cancel()
+		return "", ctx.Err()
+	}
+	if f.blockHash {
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
 	return "", nil
 }
 
@@ -101,5 +115,91 @@ func TestScanResumeAfterMidDirectoryItemCap(t *testing.T) {
 	}
 	if len(snap.Items) != 7 {
 		t.Fatalf("expected 7 items total, got %d (%v)", len(snap.Items), names)
+	}
+}
+
+func TestScanTimeBudgetAppliesDuringFileHashing(t *testing.T) {
+	be := &fakeScanBackend{
+		blockHash: true,
+		dirs: map[string][]adapter.Entry{
+			"r": {fileEntry("r", "large-a.mkv"), fileEntry("r", "large-b.mkv")},
+		},
+	}
+	job, snap, err := (&Scanner{}).ScanInMemory(context.Background(), be, nil, StartOptions{
+		RootRef: "r", TimeBudgetSec: 1, MaxDirs: 10, MaxItems: 10, ComputeLocalSHA: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !job.Truncated || job.TruncateReason != "TIME_BUDGET_REACHED" {
+		t.Fatalf("expected time-budget truncation, got truncated=%v reason=%q", job.Truncated, job.TruncateReason)
+	}
+	if len(snap.Items) != 1 || len(job.Cursor.Queue) == 0 || job.Cursor.Queue[0].Offset != 1 {
+		t.Fatalf("expected one hashed-timeout item and resumable offset 1, got items=%d queue=%+v", len(snap.Items), job.Cursor.Queue)
+	}
+}
+
+func TestScanHashByteBudgetResumesWithoutLosingItems(t *testing.T) {
+	store, err := storage.Open(t.TempDir(), "test-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	sc := &Scanner{Store: store}
+	large := int64(256 * 1024 * 1024)
+	entries := make([]adapter.Entry, 5)
+	for i := range entries {
+		entries[i] = fileEntry("r", fmt.Sprintf("f%d.mkv", i+1))
+		entries[i].Size = large
+	}
+	be := &fakeScanBackend{dirs: map[string][]adapter.Entry{"r": entries}}
+	ctx := context.Background()
+	job, snap, err := sc.RunScan(ctx, be, nil, StartOptions{
+		RootRef: "r", TimeBudgetSec: 30, MaxDirs: 10, MaxItems: 10, ComputeLocalSHA: true,
+	}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !job.Truncated || job.TruncateReason != "HASH_BUDGET_REACHED" || len(snap.Items) != 4 || job.Cursor.Queue[0].Offset != 4 {
+		t.Fatalf("first pass did not stop at the hash budget: truncated=%v reason=%q items=%d queue=%+v", job.Truncated, job.TruncateReason, len(snap.Items), job.Cursor.Queue)
+	}
+	job, snap, err = sc.RunScan(ctx, be, nil, StartOptions{
+		RootRef: "r", TimeBudgetSec: 30, MaxDirs: 10, MaxItems: 10, ComputeLocalSHA: true,
+	}, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snap.Complete || len(snap.Items) != 5 || be.hashCalls != 5 {
+		t.Fatalf("resumed scan lost work: complete=%v items=%d hash_calls=%d", snap.Complete, len(snap.Items), be.hashCalls)
+	}
+}
+
+func TestCanceledHashPassResumesFromPersistedCursor(t *testing.T) {
+	store, err := storage.Open(t.TempDir(), "test-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	sc := &Scanner{Store: store}
+	ctx, cancel := context.WithCancel(context.Background())
+	be := &fakeScanBackend{
+		cancelHash: true,
+		cancel:     cancel,
+		dirs: map[string][]adapter.Entry{
+			"r": {fileEntry("r", "first.mkv"), fileEntry("r", "second.mkv")},
+		},
+	}
+	job, _, err := sc.RunScan(ctx, be, nil, StartOptions{RootRef: "r", TimeBudgetSec: 30, MaxDirs: 10, MaxItems: 10, ComputeLocalSHA: true}, "")
+	if err == nil || len(job.Cursor.Queue) == 0 || job.Cursor.Queue[0].Offset != 0 {
+		t.Fatalf("canceled pass did not preserve its uncommitted cursor: err=%v queue=%+v", err, job.Cursor.Queue)
+	}
+
+	be.cancelHash = false
+	job, snap, err := sc.RunScan(context.Background(), be, nil, StartOptions{RootRef: "r", TimeBudgetSec: 30, MaxDirs: 10, MaxItems: 10, ComputeLocalSHA: true}, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snap.Complete || len(snap.Items) != 2 {
+		t.Fatalf("resumed pass lost canceled-pass items: complete=%v items=%+v job=%+v", snap.Complete, snap.Items, job)
 	}
 }

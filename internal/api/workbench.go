@@ -71,13 +71,13 @@ type TargetTreeItem struct {
 }
 
 type TargetTreeNode struct {
-	TargetDir     string             `json:"target_dir"`
-	Count         int                `json:"count"`
-	TotalBytes    int64              `json:"total_bytes"`
-	Actions       map[string]int     `json:"actions"`
-	ReviewCount   int                `json:"review_count"`
-	ConflictCount int                `json:"conflict_count"`
-	Items         []TargetTreeItem   `json:"items"`
+	TargetDir     string           `json:"target_dir"`
+	Count         int              `json:"count"`
+	TotalBytes    int64            `json:"total_bytes"`
+	Actions       map[string]int   `json:"actions"`
+	ReviewCount   int              `json:"review_count"`
+	ConflictCount int              `json:"conflict_count"`
+	Items         []TargetTreeItem `json:"items"`
 }
 
 func (s *Server) folderPolicyMap(backend string) map[string]string {
@@ -1004,6 +1004,7 @@ func (s *Server) buildLivePlan(ctx context.Context, snap storage.Snapshot, libra
 		Analysis:       analysis,
 		Overrides:      overrides,
 	})
+	built = s.preflightPlanTargets(ctx, built)
 	autoSafe, autoReason := planner.CanAutoExecute(built.Plan, built.Decisions, rs)
 	return built, autoSafe, autoReason, nil
 }

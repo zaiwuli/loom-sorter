@@ -3,6 +3,7 @@ package scanner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path"
 	"strings"
@@ -15,6 +16,8 @@ import (
 	"github.com/zaiwuli/loom-sorter/internal/rules"
 	"github.com/zaiwuli/loom-sorter/internal/storage"
 )
+
+const maxLocalHashBytesPerPass int64 = 1 << 30
 
 // Scanner performs resumable, budget-controlled read-only directory traversal producing immutable Snapshots.
 type Scanner struct {
@@ -67,6 +70,7 @@ func (sc *Scanner) runScan(ctx context.Context, be adapter.Backend, rs *rules.Ru
 		job.Status = "running"
 		job.Truncated = false
 		job.TruncateReason = ""
+		job.ErrorMsg = ""
 		job.UpdatedAt = now
 		// Resume callers may raise budgets to push past a previous truncation
 		// (in particular MAX_ITEMS_REACHED, where len(items) already equals the
@@ -119,7 +123,9 @@ func (sc *Scanner) runScan(ctx context.Context, be adapter.Backend, rs *rules.Ru
 		sc.publish("scan.started", job)
 	}
 
+	initialCursor := cloneScanCursor(job.Cursor)
 	deadline := time.Now().Add(time.Duration(job.TimeBudgetSec) * time.Second)
+	hashedBytes := int64(0)
 	items := existingItems
 	dirNodes := existingDirs
 	snapID := id.NewULID()
@@ -133,6 +139,7 @@ func (sc *Scanner) runScan(ctx context.Context, be adapter.Backend, rs *rules.Ru
 
 	for len(job.Cursor.Queue) > 0 {
 		if err := ctx.Err(); err != nil {
+			job.Cursor = cloneScanCursor(initialCursor)
 			job.Status = "failed"
 			job.ErrorMsg = err.Error()
 			job.UpdatedAt = id.NowUTC()
@@ -166,11 +173,20 @@ func (sc *Scanner) runScan(ctx context.Context, be adapter.Backend, rs *rules.Ru
 			listRef = storage.BackendRef{FID: strings.TrimPrefix(cur.Ref, "cid:")}
 		}
 
-		entries, err := be.ListDir(ctx, listRef)
+		listCtx, cancelList := context.WithDeadline(ctx, deadline)
+		entries, err := be.ListDir(listCtx, listRef)
+		cancelList()
 		job.Cursor.Requests++
 		if err != nil {
-			// Keep cur at the head of Queue so resuming after transient failure never drops this directory.
+			if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+				job.Truncated = true
+				job.TruncateReason = "TIME_BUDGET_REACHED"
+				break
+			}
+			// Do not commit in-memory progress on an unsuccessful pass. Restoring the
+			// pass-start cursor keeps the saved snapshot and resume position aligned.
 			job.Status = "failed"
+			job.Cursor = cloneScanCursor(initialCursor)
 			job.ErrorMsg = err.Error()
 			job.UpdatedAt = id.NowUTC()
 			if persist && sc.Store != nil {
@@ -190,6 +206,24 @@ func (sc *Scanner) runScan(ctx context.Context, be adapter.Backend, rs *rules.Ru
 		for idx, e := range entries {
 			if idx < cur.Offset {
 				continue
+			}
+			if ctx.Err() != nil {
+				job.Cursor = cloneScanCursor(initialCursor)
+				job.Status = "failed"
+				job.ErrorMsg = ctx.Err().Error()
+				job.UpdatedAt = id.NowUTC()
+				if persist && sc.Store != nil {
+					_ = sc.Store.SaveScanJob(job)
+				}
+				return job, storage.Snapshot{}, ctx.Err()
+			}
+			if time.Now().After(deadline) {
+				job.Truncated = true
+				job.TruncateReason = "TIME_BUDGET_REACHED"
+				cur.Offset = idx
+				job.Cursor.Queue[0] = cur
+				partialDir = true
+				break
 			}
 			if len(items) >= job.MaxItems {
 				job.Truncated = true
@@ -212,8 +246,21 @@ func (sc *Scanner) runScan(ctx context.Context, be adapter.Backend, rs *rules.Ru
 				mt = rs.MediaTypeForExt(ext)
 			}
 			sha := strings.ToUpper(e.SHA1)
-			if sha == "" && e.Kind == "file" && be.Kind() == "local" && opts.ComputeLocalSHA && e.Size > 0 && e.Size <= 256*1024*1024 {
-				if sum, err := be.ComputeSHA1(ctx, e.BackendRef); err == nil {
+			shouldHash := sha == "" && e.Kind == "file" && be.Kind() == "local" && opts.ComputeLocalSHA && e.Size > 0 && e.Size <= 256*1024*1024
+			if shouldHash && e.Size > maxLocalHashBytesPerPass-hashedBytes {
+				job.Truncated = true
+				job.TruncateReason = "HASH_BUDGET_REACHED"
+				cur.Offset = idx
+				job.Cursor.Queue[0] = cur
+				partialDir = true
+				break
+			}
+			if shouldHash {
+				hashedBytes += e.Size
+				hashCtx, cancelHash := context.WithDeadline(ctx, deadline)
+				sum, hashErr := be.ComputeSHA1(hashCtx, e.BackendRef)
+				cancelHash()
+				if hashErr == nil {
 					sha = sum
 				}
 			}
@@ -278,6 +325,16 @@ func (sc *Scanner) runScan(ctx context.Context, be adapter.Backend, rs *rules.Ru
 		if partialDir {
 			break
 		}
+		if err := ctx.Err(); err != nil {
+			job.Cursor = cloneScanCursor(initialCursor)
+			job.Status = "failed"
+			job.ErrorMsg = err.Error()
+			job.UpdatedAt = id.NowUTC()
+			if persist && sc.Store != nil {
+				_ = sc.Store.SaveScanJob(job)
+			}
+			return job, storage.Snapshot{}, err
+		}
 		job.Cursor.Queue = job.Cursor.Queue[1:]
 		job.Cursor.DirsVisited++
 	}
@@ -318,6 +375,11 @@ func (sc *Scanner) runScan(ctx context.Context, be adapter.Backend, rs *rules.Ru
 		sc.publish("scan.finished", map[string]any{"job": job, "snapshot_id": snap.ID, "item_count": snap.ItemCount})
 	}
 	return job, snap, nil
+}
+
+func cloneScanCursor(cursor storage.ScanCursor) storage.ScanCursor {
+	cursor.Queue = append([]storage.ScanQueueEntry(nil), cursor.Queue...)
+	return cursor
 }
 
 func (sc *Scanner) publish(ev string, payload any) {

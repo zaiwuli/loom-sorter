@@ -20,6 +20,8 @@ var forbiddenSystemRoots = []string{
 	"/etc", "/proc", "/sys", "/dev", "/root", "/bin", "/sbin", "/usr", "/lib", "/var",
 }
 
+const maxSHA1CacheEntries = 8192
+
 type sha1CacheEntry struct {
 	size  int64
 	mtime int64
@@ -335,7 +337,10 @@ func (l *LocalBackend) Purge(_ context.Context, ref storage.BackendRef) error {
 	return os.RemoveAll(p)
 }
 
-func (l *LocalBackend) ComputeSHA1(_ context.Context, ref storage.BackendRef) (string, error) {
+func (l *LocalBackend) ComputeSHA1(ctx context.Context, ref storage.BackendRef) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	p, err := l.ValidatePath(ref.Path)
 	if err != nil {
 		return "", err
@@ -356,11 +361,32 @@ func (l *LocalBackend) ComputeSHA1(_ context.Context, ref storage.BackendRef) (s
 	}
 	defer f.Close()
 	h := sha1.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
+	buf := make([]byte, 256*1024)
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		n, readErr := f.Read(buf)
+		if n > 0 {
+			if _, err := h.Write(buf[:n]); err != nil {
+				return "", err
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return "", readErr
+		}
 	}
 	sum := strings.ToUpper(hex.EncodeToString(h.Sum(nil)))
 	l.cacheMu.Lock()
+	if _, exists := l.sha1Cache[p]; !exists && len(l.sha1Cache) >= maxSHA1CacheEntries {
+		for cachedPath := range l.sha1Cache {
+			delete(l.sha1Cache, cachedPath)
+			break
+		}
+	}
 	l.sha1Cache[p] = sha1CacheEntry{size: info.Size(), mtime: info.ModTime().UnixNano(), sha1: sum}
 	l.cacheMu.Unlock()
 	return sum, nil

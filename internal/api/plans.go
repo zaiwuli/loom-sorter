@@ -67,6 +67,7 @@ func (s *Server) handlePreviewPlan(w http.ResponseWriter, r *http.Request) {
 		Analysis:       analysis,
 		Overrides:      overrides,
 	})
+	built = s.preflightPlanTargets(r.Context(), built)
 	if err := s.store.SavePlan(built.Plan); err != nil {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", err.Error())
 		return
@@ -102,6 +103,7 @@ func (s *Server) handleFoldDateDirsPlan(w http.ResponseWriter, r *http.Request) 
 		libRoot, _ = s.effectiveLibraryRoot(snap.Backend)
 	}
 	plan := planner.BuildFoldDateDirsPlan(snap, libRoot, body.Config, time.Now().UTC())
+	plan = s.preflightPlanRecord(r.Context(), plan)
 	if err := s.store.SavePlan(plan); err != nil {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", err.Error())
 		return
@@ -134,10 +136,10 @@ func (s *Server) handleGetPlan(w http.ResponseWriter, r *http.Request) {
 	}
 	stale, ageMinutes := s.checkSnapshotStale(p.SnapshotID, p.Backend)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"plan":               p,
-		"decisions":          decisions,
-		"snapshot_stale":     stale,
-		"snapshot_age_mins":  ageMinutes,
+		"plan":              p,
+		"decisions":         decisions,
+		"snapshot_stale":    stale,
+		"snapshot_age_mins": ageMinutes,
 	})
 }
 
@@ -210,6 +212,7 @@ func (s *Server) handleOverridePlan(w http.ResponseWriter, r *http.Request) {
 		Analysis:       analysis,
 		Overrides:      overrides,
 	})
+	built = s.preflightPlanTargets(r.Context(), built)
 	if err := s.store.SavePlan(built.Plan); err != nil {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", err.Error())
 		return
