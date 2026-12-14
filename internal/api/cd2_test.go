@@ -2,14 +2,18 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path"
 	"strings"
 	"testing"
 
+	"github.com/zaiwuli/loom-sorter/internal/adapter"
 	"github.com/zaiwuli/loom-sorter/internal/config"
+	"github.com/zaiwuli/loom-sorter/internal/loombridge"
 	"github.com/zaiwuli/loom-sorter/internal/storage"
 )
 
@@ -108,5 +112,108 @@ func TestCD2SettingsPluginToggleAndTreePreviewAPI(t *testing.T) {
 	testResp.Body.Close()
 	if tr["ok"] != false {
 		t.Fatalf("expected unreachable cd2 test ok=false, got %+v", tr)
+	}
+}
+
+type fakeCD2Lister struct {
+	dirs map[string][]adapter.Entry
+}
+
+func (f *fakeCD2Lister) ListDir(_ context.Context, dirRef storage.BackendRef) ([]adapter.Entry, error) {
+	p := adapter.CleanCD2Path(dirRef.Path)
+	entries, ok := f.dirs[p]
+	if !ok {
+		return nil, fmt.Errorf(`CD2_LIST_ERROR: rpc error: code = NotFound desc = get_subfiles of %q error: not found under "/"`, p)
+	}
+	return entries, nil
+}
+
+func (f *fakeCD2Lister) ListDirWithOptions(ctx context.Context, dirRef storage.BackendRef, _ bool) ([]adapter.Entry, error) {
+	return f.ListDir(ctx, dirRef)
+}
+
+func TestCD2SettingsSyncsMountPrefixAndHealsLegacyStalePrefix(t *testing.T) {
+	srv, h, _, _ := setupTestServer(t)
+
+	// Simulate legacy DB state: RootPath was saved as /115open while
+	// P115MountPrefix stayed on default /115 and poisoned cd2_cid_path_cache.
+	if err := srv.store.SetJSON("cd2_settings", CD2Settings{
+		Enabled:         true,
+		Address:         "http://cd2:19798",
+		RootPath:        "/115open",
+		P115MountPrefix: "/115",
+		MinIntervalMs:   350,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srv.saveCIDPathCacheEntry("999", "/115/最近接收/云锦/解压输出/2026-12-12")
+
+	loaded := srv.loadCD2Settings()
+	if loaded.P115MountPrefix != "/115open" {
+		t.Fatalf("expected legacy P115MountPrefix self-healed to /115open, got %q", loaded.P115MountPrefix)
+	}
+	if p, exact := resolveCIDToCD2Path("999", loombridge.State{}, loaded, srv.loadCIDPathCache()); exact || p != "" {
+		t.Fatalf("stale /115 cache entry must be ignored when mount prefix is /115open, got (%q, %v)", p, exact)
+	}
+
+	// Updating root_path to a subfolder derives the top-level mount segment and clears CID cache.
+	rec := doReq(t, h, http.MethodPut, "/api/v1/settings", map[string]any{
+		"cd2": map[string]any{
+			"root_path": "/115云盘/Media",
+		},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/v1/settings failed: %d %s", rec.Code, rec.Body.String())
+	}
+	after := srv.loadCD2Settings()
+	if after.P115MountPrefix != "/115云盘" {
+		t.Fatalf("expected P115MountPrefix derived from root_path to be /115云盘, got %q", after.P115MountPrefix)
+	}
+	if cache := srv.loadCIDPathCache(); len(cache) != 0 {
+		t.Fatalf("expected cd2_cid_path_cache cleared on root_path change, got %+v", cache)
+	}
+}
+
+func TestResolveCD2PathFromBreadcrumbsAutoDiscoversMountPrefix(t *testing.T) {
+	srv, _, _, _ := setupTestServer(t)
+	if err := srv.store.SetJSON("cd2_settings", CD2Settings{
+		Enabled:         true,
+		Address:         "http://cd2:19798",
+		RootPath:        "/115",
+		P115MountPrefix: "/115",
+		MinIntervalMs:   350,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	lister := &fakeCD2Lister{
+		dirs: map[string][]adapter.Entry{
+			"/": {
+				{Name: "aliyun", Kind: "dir", BackendRef: storage.BackendRef{Path: "/aliyun"}},
+				{Name: "115open", Kind: "dir", BackendRef: storage.BackendRef{Path: "/115open"}},
+			},
+			"/115open":      {{Name: "最近接收", Kind: "dir", BackendRef: storage.BackendRef{Path: "/115open/最近接收"}}},
+			"/115open/最近接收": {{Name: "云锦", Kind: "dir", BackendRef: storage.BackendRef{Path: "/115open/最近接收/云锦"}}},
+			"/115open/最近接收/云锦/解压输出/2026-12-12": {{Name: "demo.mkv", Kind: "file", BackendRef: storage.BackendRef{Path: "/115open/最近接收/云锦/解压输出/2026-12-12/demo.mkv"}}},
+		},
+	}
+
+	ctx := context.Background()
+	cd2St := srv.loadCD2Settings()
+	gotPath, mountPrefix, exact := resolveCD2PathFromBreadcrumbs(ctx, lister, cd2St, []string{"最近接收", "云锦", "解压输出", "2026-12-12"})
+	wantPath := "/115open/最近接收/云锦/解压输出/2026-12-12"
+	if !exact || gotPath != wantPath || mountPrefix != "/115open" {
+		t.Fatalf("resolveCD2PathFromBreadcrumbs = (%q, %q, %v), want (%q, %q, true)", gotPath, mountPrefix, exact, wantPath, "/115open")
+	}
+
+	srv.persistDiscoveredCD2MountPrefix(ctx, lister, mountPrefix)
+	healed := srv.loadCD2Settings()
+	if healed.P115MountPrefix != "/115open" || healed.RootPath != "/115open" {
+		t.Fatalf("expected persisted discovered mount prefix /115open, got %+v", healed)
+	}
+
+	fallback := resolveFallbackCD2BaseDir(ctx, lister, CD2Settings{RootPath: "/missing", P115MountPrefix: "/missing"}, "extract")
+	if fallback != "/115open" {
+		t.Fatalf("expected fallback base dir /115open, got %q", fallback)
 	}
 }

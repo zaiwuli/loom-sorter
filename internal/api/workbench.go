@@ -580,9 +580,17 @@ func (s *Server) handleBrowse(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "CD2_NOT_CONNECTED", "CloudDrive2 未连接（请先在「CloudDrive2 连接」插件卡片中配置并启用）")
 			return
 		}
+		explicitRef := strings.TrimSpace(r.URL.Query().Get("ref")) != ""
 		targetPath := adapter.CleanCD2Path(ref)
 		forceRefresh := r.URL.Query().Get("refresh") == "1"
 		entries, err := cd2BE.ListDirWithOptions(r.Context(), storage.BackendRef{Path: targetPath}, forceRefresh)
+		if err != nil && !explicitRef && targetPath != "/" && isCD2NotFoundError(err) {
+			if rootEntries, rootErr := cd2BE.ListDirWithOptions(r.Context(), storage.BackendRef{Path: "/"}, forceRefresh); rootErr == nil {
+				targetPath = "/"
+				entries = rootEntries
+				err = nil
+			}
+		}
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, "BROWSE_ERROR", err.Error())
 			return

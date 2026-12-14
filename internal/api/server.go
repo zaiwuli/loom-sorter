@@ -1020,6 +1020,8 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 
 	if body.CD2 != nil {
 		cur := s.loadCD2SettingsRaw()
+		oldRoot := cur.RootPath
+		oldPrefix := cur.P115MountPrefix
 		if body.CD2.Enabled != nil {
 			cur.Enabled = *body.CD2.Enabled
 		}
@@ -1041,6 +1043,10 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if body.CD2.P115MountPrefix != nil && strings.TrimSpace(*body.CD2.P115MountPrefix) != "" {
 			cur.P115MountPrefix = adapter.CleanCD2Path(*body.CD2.P115MountPrefix)
+		} else if body.CD2.RootPath != nil && strings.TrimSpace(*body.CD2.RootPath) != "" {
+			if cur.P115MountPrefix == "" || cur.P115MountPrefix == oldRoot || cur.P115MountPrefix == cd2MountRoot(oldRoot) || (cur.P115MountPrefix == "/115" && cur.RootPath != "/") {
+				cur.P115MountPrefix = cd2MountRoot(cur.RootPath)
+			}
 		}
 		if body.CD2.LoomExtractPath != nil {
 			cur.LoomExtractPath = strings.TrimSpace(*body.CD2.LoomExtractPath)
@@ -1078,6 +1084,9 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 			cur.APITokenSealed = sealed
 		}
 		_ = s.store.SetJSON("cd2_settings", cur)
+		if cur.RootPath != oldRoot || cur.P115MountPrefix != oldPrefix {
+			s.clearCIDPathCache()
+		}
 		s.reloadBackends()
 	}
 

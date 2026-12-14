@@ -52,11 +52,42 @@ func defaultPluginStates() map[string]PluginState {
 	}
 }
 
+func cd2MountRoot(p string) string {
+	clean := adapter.CleanCD2Path(p)
+	if clean == "/" {
+		return "/"
+	}
+	trimmed := strings.TrimPrefix(clean, "/")
+	if idx := strings.IndexByte(trimmed, '/'); idx >= 0 {
+		trimmed = trimmed[:idx]
+	}
+	if trimmed == "" {
+		return "/"
+	}
+	return "/" + trimmed
+}
+
+func cd2PathWithin(p, prefix string) bool {
+	p = adapter.CleanCD2Path(p)
+	prefix = adapter.CleanCD2Path(prefix)
+	if prefix == "/" {
+		return true
+	}
+	return p == prefix || strings.HasPrefix(p, prefix+"/")
+}
+
+func isCD2NotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "notfound") || strings.Contains(msg, "not found") || strings.Contains(msg, "no such file")
+}
+
 func (s *Server) loadCD2SettingsRaw() CD2Settings {
 	st := CD2Settings{
-		RootPath:        "/115",
-		P115MountPrefix: "/115",
-		MinIntervalMs:   350,
+		RootPath:      "/115",
+		MinIntervalMs: 350,
 	}
 	_, _ = s.store.GetJSON("cd2_settings", &st)
 	if strings.TrimSpace(st.RootPath) == "" {
@@ -69,9 +100,14 @@ func (s *Server) loadCD2SettingsRaw() CD2Settings {
 		st.LibraryRoot = ""
 	}
 	if strings.TrimSpace(st.P115MountPrefix) == "" {
-		st.P115MountPrefix = st.RootPath
+		st.P115MountPrefix = cd2MountRoot(st.RootPath)
 	}
 	st.P115MountPrefix = adapter.CleanCD2Path(st.P115MountPrefix)
+	// Self-heal legacy saved settings where RootPath was updated via the UI
+	// (e.g. "/115open") while P115MountPrefix remained stuck on default "/115".
+	if st.P115MountPrefix == "/115" && st.RootPath != "/" && !cd2PathWithin(st.RootPath, "/115") {
+		st.P115MountPrefix = cd2MountRoot(st.RootPath)
+	}
 	if strings.TrimSpace(st.LoomExtractPath) != "" {
 		st.LoomExtractPath = adapter.CleanCD2Path(st.LoomExtractPath)
 	}
@@ -348,13 +384,31 @@ func (s *Server) saveCIDPathCacheEntry(cid, cd2Path string) {
 	_ = s.store.SetJSON("cd2_cid_path_cache", m)
 }
 
+func (s *Server) deleteCIDPathCacheEntry(cid string) {
+	cid = strings.TrimSpace(cid)
+	if cid == "" {
+		return
+	}
+	m := s.loadCIDPathCache()
+	if _, ok := m[cid]; ok {
+		delete(m, cid)
+		_ = s.store.SetJSON("cd2_cid_path_cache", m)
+	}
+}
+
+func (s *Server) clearCIDPathCache() {
+	_ = s.store.SetJSON("cd2_cid_path_cache", map[string]string{})
+}
+
 func resolveCIDToCD2Path(cid string, br loombridge.State, cd2St CD2Settings, cidCache map[string]string) (string, bool) {
 	cid = strings.TrimSpace(cid)
 	if cid == "" || cid == "0" {
 		return "", false
 	}
 	if cached, ok := cidCache[cid]; ok && cached != "" {
-		return cached, true
+		if cd2St.P115MountPrefix == "/" || cd2PathWithin(cached, cd2St.P115MountPrefix) {
+			return cached, true
+		}
 	}
 	if cid == br.ExtractOutputCID {
 		if cd2St.LoomExtractPath != "" {
@@ -423,10 +477,150 @@ func guessLoomCD2Subdir(mountPrefix, cloudRootName, subName string) string {
 	return adapter.CleanCD2Path(path.Join(parts...))
 }
 
+type cd2DirLister interface {
+	ListDir(ctx context.Context, dirRef storage.BackendRef) ([]adapter.Entry, error)
+	ListDirWithOptions(ctx context.Context, dirRef storage.BackendRef, forceRefresh bool) ([]adapter.Entry, error)
+}
+
+func discoverCD2MountCandidates(ctx context.Context, cd2BE cd2DirLister, cd2St CD2Settings) []string {
+	var candidates []string
+	seen := map[string]bool{}
+	add := func(p string) {
+		p = adapter.CleanCD2Path(p)
+		if p == "/" || seen[p] {
+			return
+		}
+		seen[p] = true
+		candidates = append(candidates, p)
+	}
+	if cd2St.P115MountPrefix != "" {
+		add(cd2St.P115MountPrefix)
+	}
+	if cd2St.RootPath != "" {
+		add(cd2MountRoot(cd2St.RootPath))
+	}
+	rootEntries, err := cd2BE.ListDir(ctx, storage.BackendRef{Path: "/"})
+	if err == nil {
+		var preferred, others []string
+		for _, e := range rootEntries {
+			if e.Kind != "dir" {
+				continue
+			}
+			mp := adapter.CleanCD2Path(e.BackendRef.Path)
+			if mp == "/" && strings.TrimSpace(e.Name) != "" {
+				mp = adapter.CleanCD2Path("/" + strings.TrimSpace(e.Name))
+			}
+			if mp == "/" || seen[mp] {
+				continue
+			}
+			if strings.Contains(strings.ToLower(path.Base(mp)), "115") {
+				preferred = append(preferred, mp)
+			} else {
+				others = append(others, mp)
+			}
+		}
+		for _, mp := range preferred {
+			add(mp)
+		}
+		for _, mp := range others {
+			add(mp)
+		}
+	}
+	return candidates
+}
+
+// resolveCD2PathFromBreadcrumbs maps 115 relative breadcrumb segments onto an
+// existing CloudDrive2 mount prefix. It tries the configured prefix first and
+// falls back to auto-discovering mounts under "/" if the configured prefix does
+// not exist in CD2.
+func resolveCD2PathFromBreadcrumbs(ctx context.Context, cd2BE cd2DirLister, cd2St CD2Settings, relSegs []string) (resolvedPath string, mountPrefix string, exact bool) {
+	candidates := discoverCD2MountCandidates(ctx, cd2BE, cd2St)
+	for _, prefix := range candidates {
+		full := adapter.CleanCD2Path(path.Join(append([]string{prefix}, relSegs...)...))
+		if _, err := cd2BE.ListDir(ctx, storage.BackendRef{Path: full}); err == nil {
+			return full, prefix, true
+		}
+	}
+	// If the leaf folder was freshly created and not yet in CD2's cache, verify
+	// which mount contains the top-level 115 folder and refresh the parent once.
+	if len(relSegs) > 0 {
+		for _, prefix := range candidates {
+			firstPath := adapter.CleanCD2Path(path.Join(prefix, relSegs[0]))
+			if _, err := cd2BE.ListDir(ctx, storage.BackendRef{Path: firstPath}); err != nil {
+				continue
+			}
+			full := adapter.CleanCD2Path(path.Join(append([]string{prefix}, relSegs...)...))
+			parentDir := adapter.CleanCD2Path(path.Dir(full))
+			_, _ = cd2BE.ListDirWithOptions(ctx, storage.BackendRef{Path: parentDir}, true)
+			if _, err := cd2BE.ListDir(ctx, storage.BackendRef{Path: full}); err == nil {
+				return full, prefix, true
+			}
+			// Walk upward to the deepest existing ancestor under the confirmed mount.
+			for cur := parentDir; cur != "/" && cd2PathWithin(cur, prefix); cur = adapter.CleanCD2Path(path.Dir(cur)) {
+				if _, err := cd2BE.ListDir(ctx, storage.BackendRef{Path: cur}); err == nil {
+					return cur, prefix, false
+				}
+				if cur == prefix {
+					break
+				}
+			}
+			return prefix, prefix, false
+		}
+	}
+	return "", "", false
+}
+
+func (s *Server) persistDiscoveredCD2MountPrefix(ctx context.Context, cd2BE cd2DirLister, discovered string) {
+	discovered = cd2MountRoot(discovered)
+	if discovered == "" || discovered == "/" {
+		return
+	}
+	cur := s.loadCD2SettingsRaw()
+	if cur.P115MountPrefix == discovered {
+		return
+	}
+	// Only auto-heal when the previously stored prefix is missing or invalid in CD2.
+	if cur.P115MountPrefix != "" && cur.P115MountPrefix != "/" {
+		if _, err := cd2BE.ListDir(ctx, storage.BackendRef{Path: cur.P115MountPrefix}); err == nil || !isCD2NotFoundError(err) {
+			return
+		}
+	}
+	cur.P115MountPrefix = discovered
+	if cur.RootPath == "/115" && discovered != "/115" {
+		cur.RootPath = discovered
+	}
+	_ = s.store.SetJSON("cd2_settings", cur)
+}
+
+func resolveFallbackCD2BaseDir(ctx context.Context, cd2BE cd2DirLister, cd2St CD2Settings, taskKind string) string {
+	var candidates []string
+	if taskKind == "extract" && cd2St.LoomExtractPath != "" {
+		candidates = append(candidates, cd2St.LoomExtractPath)
+	} else if taskKind != "extract" && cd2St.LoomOfflinePath != "" {
+		candidates = append(candidates, cd2St.LoomOfflinePath)
+	}
+	if cd2St.RootPath != "" {
+		candidates = append(candidates, cd2St.RootPath)
+	}
+	candidates = append(candidates, discoverCD2MountCandidates(ctx, cd2BE, cd2St)...)
+	seen := map[string]bool{}
+	for _, dir := range candidates {
+		dir = adapter.CleanCD2Path(dir)
+		if seen[dir] {
+			continue
+		}
+		seen[dir] = true
+		if _, err := cd2BE.ListDir(ctx, storage.BackendRef{Path: dir}); err == nil {
+			return dir
+		}
+	}
+	return "/"
+}
+
 // handleResolveLoomTaskCD2 resolves a Loom task's cloud target to an exact CD2 path ON DEMAND (only when user clicks).
 // Strategy:
-//  1. Zero-request cache or direct path mapping.
-//  2. If 115 is connected and task has a numeric CID, issue 1 lightweight breadcrumb lookup and cache CID->CD2 path permanently.
+//  1. Zero-request cache or direct path mapping (validated against CD2; stale NotFound entries are evicted).
+//  2. If 115 is connected and task has a numeric CID, issue 1 lightweight breadcrumb lookup, verify/auto-detect the CD2 mount prefix, and cache CID->CD2 path.
 //  3. Pure CD2 cache fallback (0 115 calls): check CD2 extract/offline folder cache for a subfolder matching the task title.
 func (s *Server) handleResolveLoomTaskCD2(w http.ResponseWriter, r *http.Request) {
 	taskID := strings.TrimSpace(r.PathValue("id"))
@@ -480,52 +674,66 @@ func (s *Server) handleResolveLoomTaskCD2(w http.ResponseWriter, r *http.Request
 
 	cd2St := s.loadCD2Settings()
 	cidCache := s.loadCIDPathCache()
-
-	// Tier 1: static mapping / SQLite CID->path cache (0 requests)
-	if p, exact := s.resolveLoomTaskCD2Static(*task, br, cd2St, cidCache); exact && p != "" {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"backend": "cd2",
-			"ref":     p,
-			"exact":   true,
-			"source":  "cd2_cache_map",
-		})
-		return
-	}
-
-	// Tier 2: 1 lightweight 115 breadcrumb lookup -> map onto P115MountPrefix & cache permanently
 	cid := strings.TrimSpace(task.TargetCID)
 	if cid == "" || cid == "0" {
 		cid = strings.TrimSpace(task.ResolvedRef)
 	}
+
+	// Tier 1: static mapping / SQLite CID->path cache (validated against CD2 cache)
+	if p, exact := s.resolveLoomTaskCD2Static(*task, br, cd2St, cidCache); exact && p != "" {
+		if _, err := cd2BE.ListDir(r.Context(), storage.BackendRef{Path: p}); err == nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"backend": "cd2",
+				"ref":     p,
+				"exact":   true,
+				"source":  "cd2_cache_map",
+			})
+			return
+		} else if isCD2NotFoundError(err) && cid != "" && cid != "0" {
+			s.deleteCIDPathCacheEntry(cid)
+		}
+	}
+
+	// Tier 2: 1 lightweight 115 breadcrumb lookup -> map onto a verified CD2 mount prefix & cache
 	if p115BE != nil && cid != "" && cid != "0" {
 		_, rawBC, err := p115BE.ListDirWithBreadcrumbs(r.Context(), storage.BackendRef{FID: cid})
 		if err == nil && len(rawBC) > 0 {
-			segs := []string{cd2St.P115MountPrefix}
+			relSegs := make([]string, 0, len(rawBC))
 			for _, seg := range rawBC {
 				if seg.CID == "0" || strings.TrimSpace(seg.Name) == "" {
 					continue
 				}
-				segs = append(segs, strings.TrimSpace(seg.Name))
+				relSegs = append(relSegs, strings.TrimSpace(seg.Name))
 			}
-			mapped := adapter.CleanCD2Path(path.Join(segs...))
-			s.saveCIDPathCacheEntry(cid, mapped)
-			writeJSON(w, http.StatusOK, map[string]any{
-				"backend": "cd2",
-				"ref":     mapped,
-				"exact":   true,
-				"source":  "p115_breadcrumb_cached",
-			})
-			return
+			if mapped, detectedPrefix, exact := resolveCD2PathFromBreadcrumbs(r.Context(), cd2BE, cd2St, relSegs); mapped != "" {
+				if detectedPrefix != "" {
+					s.persistDiscoveredCD2MountPrefix(r.Context(), cd2BE, detectedPrefix)
+					cd2St = s.loadCD2Settings()
+				}
+				if exact {
+					s.saveCIDPathCacheEntry(cid, mapped)
+					writeJSON(w, http.StatusOK, map[string]any{
+						"backend": "cd2",
+						"ref":     mapped,
+						"exact":   true,
+						"source":  "p115_breadcrumb_cached",
+					})
+					return
+				}
+				writeJSON(w, http.StatusOK, map[string]any{
+					"backend": "cd2",
+					"ref":     mapped,
+					"exact":   false,
+					"source":  "p115_breadcrumb_parent",
+					"hint":    "未在 CD2 找到精确子目录，已定位到上级目录，请在列表中点击进入",
+				})
+				return
+			}
 		}
 	}
 
-	// Tier 3: Pure CD2 cache search (0 115 calls!) inside extract/offline/root folder
-	baseDir := cd2St.RootPath
-	if task.Kind == "extract" && cd2St.LoomExtractPath != "" {
-		baseDir = cd2St.LoomExtractPath
-	} else if task.Kind != "extract" && cd2St.LoomOfflinePath != "" {
-		baseDir = cd2St.LoomOfflinePath
-	}
+	// Tier 3: Pure CD2 cache search (0 115 calls!) inside a verified extract/offline/root folder
+	baseDir := resolveFallbackCD2BaseDir(r.Context(), cd2BE, cd2St, task.Kind)
 	titleNorm := strings.ToLower(strings.TrimSpace(task.Title))
 	// Strip common archive extension from extract task title for folder matching
 	for _, ext := range []string{".zip", ".rar", ".7z", ".tar.gz", ".tgz", ".tar"} {
