@@ -45,12 +45,12 @@ type UnitFacts struct {
 
 // TraceEntry explains how a single rule was evaluated for the "Why" drawer (S-UI-RUL).
 type TraceEntry struct {
-	RuleID      string   `json:"rule_id"`
-	Tier        string   `json:"tier"`
-	Priority    int      `json:"priority"`
-	Matched     bool     `json:"matched"`
-	ExcludedBy  string   `json:"excluded_by,omitempty"`
-	Details     []string `json:"details,omitempty"`
+	RuleID     string   `json:"rule_id"`
+	Tier       string   `json:"tier"`
+	Priority   int      `json:"priority"`
+	Matched    bool     `json:"matched"`
+	ExcludedBy string   `json:"excluded_by,omitempty"`
+	Details    []string `json:"details,omitempty"`
 }
 
 // Decision is the pure deterministic output of Rule Engine for one organizing unit.
@@ -74,8 +74,65 @@ type Decision struct {
 
 var templateVarRe = regexp.MustCompile(`\{([a-zA-Z0-9_.]+)(?:\|default:([^}]*))?\}`)
 
+// Evaluator prepares immutable rule-set data once so large plans do not sort
+// the rules or compile the same regular expressions for every unit.
+type Evaluator struct {
+	rs      *RuleSet
+	ordered []Rule
+	regexes map[string]*regexp.Regexp
+}
+
+// NewEvaluator builds a reusable evaluator for a rule set.
+func NewEvaluator(rs *RuleSet) *Evaluator {
+	e := &Evaluator{rs: rs, regexes: make(map[string]*regexp.Regexp)}
+	if rs == nil {
+		return e
+	}
+	e.ordered = sortedEnabledRules(rs.Rules)
+	for _, r := range e.ordered {
+		if r.Match != nil {
+			e.compileConditionRegexes(*r.Match)
+		}
+		for _, c := range r.Unless {
+			e.compileConditionRegexes(c)
+		}
+	}
+	return e
+}
+
+func (e *Evaluator) compileConditionRegexes(c Condition) {
+	for _, pattern := range []string{c.NameRegex, c.ParentNameRegex} {
+		if pattern == "" {
+			continue
+		}
+		if _, ok := e.regexes[pattern]; !ok {
+			re, err := regexp.Compile(pattern)
+			if err == nil {
+				e.regexes[pattern] = re
+			} else {
+				e.regexes[pattern] = nil
+			}
+		}
+	}
+	for _, sub := range c.All {
+		e.compileConditionRegexes(sub)
+	}
+	for _, sub := range c.Any {
+		e.compileConditionRegexes(sub)
+	}
+	for _, sub := range c.None {
+		e.compileConditionRegexes(sub)
+	}
+}
+
 // Evaluate runs the pure deterministic rule engine against one UnitFacts.
 func Evaluate(rs *RuleSet, u UnitFacts) Decision {
+	return NewEvaluator(rs).Evaluate(u)
+}
+
+// Evaluate applies the prepared rules to one organizing unit.
+func (e *Evaluator) Evaluate(u UnitFacts) Decision {
+	rs := e.rs
 	dec := Decision{
 		UnitID:     u.UnitID,
 		StableKey:  u.StableKey,
@@ -107,6 +164,13 @@ func Evaluate(rs *RuleSet, u UnitFacts) Decision {
 		return dec
 	}
 	if u.EmptyDir {
+		if !rs.Defaults.AutoCleanEmptyDirs {
+			dec.RuleID = "builtin:empty-dir-cleanup-disabled"
+			dec.Tier = "guard"
+			dec.Action = "skip"
+			dec.Trace = []TraceEntry{{RuleID: dec.RuleID, Tier: "guard", Matched: true, Details: []string{"automatic empty-directory cleanup is disabled"}}}
+			return dec
+		}
 		dec.RuleID = "builtin:empty-dir"
 		dec.Tier = "junk"
 		dec.Action = "rmdir_empty"
@@ -114,11 +178,10 @@ func Evaluate(rs *RuleSet, u UnitFacts) Decision {
 		return dec
 	}
 
-	ordered := sortedEnabledRules(rs.Rules)
 	var winners []Rule
 	var trace []TraceEntry
 
-	for _, r := range ordered {
+	for _, r := range e.ordered {
 		te := TraceEntry{RuleID: r.ID, Tier: r.Tier, Priority: r.Priority}
 		if !matchScope(r.Scope, u) {
 			te.Details = append(te.Details, "scope mismatch")
@@ -128,14 +191,14 @@ func Evaluate(rs *RuleSet, u UnitFacts) Decision {
 		matched := true
 		if r.Match != nil {
 			var det []string
-			matched, det = evalCondition(rs, *r.Match, u)
+			matched, det = e.evalCondition(*r.Match, u)
 			te.Details = append(te.Details, det...)
 		} else {
 			te.Details = append(te.Details, "fallback catch-all")
 		}
 		if matched && len(r.Unless) > 0 {
 			for i, uCond := range r.Unless {
-				uHit, uDet := evalCondition(rs, uCond, u)
+				uHit, uDet := e.evalCondition(uCond, u)
 				if uHit {
 					matched = false
 					te.ExcludedBy = fmt.Sprintf("unless[%d]", i)
@@ -333,11 +396,12 @@ func matchScope(sc *RuleScope, u UnitFacts) bool {
 	return true
 }
 
-func evalCondition(rs *RuleSet, c Condition, u UnitFacts) (bool, []string) {
+func (e *Evaluator) evalCondition(c Condition, u UnitFacts) (bool, []string) {
+	rs := e.rs
 	var details []string
 	if len(c.All) > 0 {
 		for _, sub := range c.All {
-			ok, d := evalCondition(rs, sub, u)
+			ok, d := e.evalCondition(sub, u)
 			details = append(details, d...)
 			if !ok {
 				return false, details
@@ -347,7 +411,7 @@ func evalCondition(rs *RuleSet, c Condition, u UnitFacts) (bool, []string) {
 	if len(c.Any) > 0 {
 		anyHit := false
 		for _, sub := range c.Any {
-			ok, d := evalCondition(rs, sub, u)
+			ok, d := e.evalCondition(sub, u)
 			details = append(details, d...)
 			if ok {
 				anyHit = true
@@ -360,7 +424,7 @@ func evalCondition(rs *RuleSet, c Condition, u UnitFacts) (bool, []string) {
 	}
 	if len(c.None) > 0 {
 		for _, sub := range c.None {
-			ok, d := evalCondition(rs, sub, u)
+			ok, d := e.evalCondition(sub, u)
 			if ok {
 				details = append(details, "none violated: "+strings.Join(d, ","))
 				return false, details
@@ -370,8 +434,8 @@ func evalCondition(rs *RuleSet, c Condition, u UnitFacts) (bool, []string) {
 
 	lowerName := strings.ToLower(u.Name)
 	if c.NameRegex != "" {
-		re, err := regexp.Compile(c.NameRegex)
-		if err != nil || !re.MatchString(u.Name) {
+		re := e.regexes[c.NameRegex]
+		if re == nil || !re.MatchString(u.Name) {
 			return false, append(details, "name_regex=false")
 		}
 		details = append(details, "name_regex=true")
@@ -451,8 +515,8 @@ func evalCondition(rs *RuleSet, c Condition, u UnitFacts) (bool, []string) {
 		details = append(details, "path_glob=true")
 	}
 	if c.ParentNameRegex != "" {
-		re, err := regexp.Compile(c.ParentNameRegex)
-		if err != nil || !re.MatchString(u.ParentName) {
+		re := e.regexes[c.ParentNameRegex]
+		if re == nil || !re.MatchString(u.ParentName) {
 			return false, append(details, "parent_name_regex=false")
 		}
 		details = append(details, "parent_name_regex=true")

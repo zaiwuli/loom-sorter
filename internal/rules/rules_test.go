@@ -182,3 +182,21 @@ func TestDefaultPureGalleryRuleMatchesGalleryBundle(t *testing.T) {
 		t.Fatalf("expected pure-gallery rule to match bundle.kind=gallery, got rule=%q action=%q", dec.RuleID, dec.Action)
 	}
 }
+
+func TestEmptyDirectoryCleanupSetting(t *testing.T) {
+	rs, err := ParseYAML(DefaultRuleSetYAML())
+	if err != nil {
+		t.Fatalf("parse default rules: %v", err)
+	}
+	u := UnitFacts{UnitID: "empty", Name: "empty", Kind: "dir", EmptyDir: true}
+
+	rs.Defaults.AutoCleanEmptyDirs = false
+	if got := NewEvaluator(rs).Evaluate(u); got.Action != "skip" {
+		t.Fatalf("disabled empty-directory cleanup action = %q, want skip", got.Action)
+	}
+
+	rs.Defaults.AutoCleanEmptyDirs = true
+	if got := NewEvaluator(rs).Evaluate(u); got.Action != "rmdir_empty" {
+		t.Fatalf("enabled empty-directory cleanup action = %q, want rmdir_empty", got.Action)
+	}
+}

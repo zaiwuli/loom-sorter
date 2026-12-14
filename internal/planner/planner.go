@@ -51,12 +51,12 @@ func BuildPlan(in BuildInput) BuildResult {
 	}
 
 	type rawMove struct {
-		unit       rules.UnitFacts
-		dec        rules.Decision
-		item       storage.SnapshotItem
-		opType     string
-		targetRel  string // relative dir under LibraryRoot
-		dstName    string
+		unit        rules.UnitFacts
+		dec         rules.Decision
+		item        storage.SnapshotItem
+		opType      string
+		targetRel   string // relative dir under LibraryRoot
+		dstName     string
 		destructive bool
 		reversible  bool
 	}
@@ -65,9 +65,10 @@ func BuildPlan(in BuildInput) BuildResult {
 	var emptyRm []storage.SnapshotItem
 	var mkdirSet = map[string]bool{}
 	occupiedTargets := map[string]string{} // normalized "targetRel/dstName" -> unitID
+	evaluator := rules.NewEvaluator(in.RuleSet)
 
 	for _, u := range in.Analysis.Units {
-		dec := rules.Evaluate(in.RuleSet, u)
+		dec := evaluator.Evaluate(u)
 		appliedOv := applyOverridesToDecision(&dec, ovMap[u.StableKey])
 
 		for _, w := range dec.Warnings {

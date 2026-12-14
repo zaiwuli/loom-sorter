@@ -248,14 +248,16 @@ func (s *Server) handleRuleImpact(w http.ResponseWriter, r *http.Request) {
 
 	curAnalysis := analyzer.Analyze(snap, currentRS, analyzer.AnalyzeOptions{})
 	newAnalysis := analyzer.Analyze(snap, candidateRS, analyzer.AnalyzeOptions{})
+	currentEvaluator := rules.NewEvaluator(currentRS)
+	candidateEvaluator := rules.NewEvaluator(candidateRS)
 	curByKey := map[string]rules.Decision{}
 	for _, u := range curAnalysis.Units {
-		curByKey[u.StableKey] = rules.Evaluate(currentRS, u)
+		curByKey[u.StableKey] = currentEvaluator.Evaluate(u)
 	}
 	changed := 0
 	var samples []map[string]any
 	for _, u := range newAnalysis.Units {
-		nd := rules.Evaluate(candidateRS, u)
+		nd := candidateEvaluator.Evaluate(u)
 		od, exists := curByKey[u.StableKey]
 		if !exists || od.Action != nd.Action || od.Target != nd.Target || od.NameAfter != nd.NameAfter || od.RuleID != nd.RuleID {
 			changed++

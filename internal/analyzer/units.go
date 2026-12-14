@@ -12,11 +12,11 @@ import (
 
 // AnalysisResult holds the deterministic set of resolved organizing units and empty/shell directories.
 type AnalysisResult struct {
-	Units       []rules.UnitFacts        `json:"units"`
-	ShellDirs   []storage.SnapshotItem   `json:"shell_dirs,omitempty"`
-	EmptyDirs   []storage.SnapshotItem   `json:"empty_dirs,omitempty"`
-	Duplicates  []DuplicateSummary       `json:"duplicates,omitempty"`
-	ItemsByID   map[string]storage.SnapshotItem `json:"-"`
+	Units      []rules.UnitFacts               `json:"units"`
+	ShellDirs  []storage.SnapshotItem          `json:"shell_dirs,omitempty"`
+	EmptyDirs  []storage.SnapshotItem          `json:"empty_dirs,omitempty"`
+	Duplicates []DuplicateSummary              `json:"duplicates,omitempty"`
+	ItemsByID  map[string]storage.SnapshotItem `json:"-"`
 }
 
 // DuplicateSummary reports a detected SHA1+size duplicate for export/UI.
@@ -37,6 +37,17 @@ type AnalyzeOptions struct {
 	PinnedKeys     map[string]bool
 	CollectionKeys map[string]bool
 	FolderPolicies map[string]string // folder_key (stable_key / fid / rel_path / path) -> KEEP_WHOLE | UNPACK | STAGING
+}
+
+type subtreeSummary struct {
+	empty         bool
+	hasInProgress bool
+	hasBDMV       bool
+	hasVideoTS    bool
+	images        int
+	videos        int
+	archives      int
+	otherFiles    int
 }
 
 // Analyze runs the deterministic top-down organizing unit resolution algorithm (§6.3) over snap.
@@ -61,6 +72,7 @@ func Analyze(snap storage.Snapshot, rs *rules.RuleSet, opts AnalyzeOptions) Anal
 			return childrenByParent[k][i].RelPath < childrenByParent[k][j].RelPath
 		})
 	}
+	subtrees := summarizeSubtrees(childrenByParent, rs)
 
 	protectedNames := make(map[string]bool, len(rs.ProtectedDirs))
 	for _, p := range rs.ProtectedDirs {
@@ -123,22 +135,29 @@ func Analyze(snap storage.Snapshot, rs *rules.RuleSet, opts AnalyzeOptions) Anal
 				res.Units = append(res.Units, buildDirUnit(d, ancestorsOf(d.ParentItemID), rs, opts, "", false, false, true, false, nil))
 				continue
 			}
-			allDesc := collectSubtree(d.ItemID, childrenByParent)
-			if containsInProgress(allDesc) {
+			summary := subtrees[d.ItemID]
+			if summary.hasInProgress {
 				continue
+			}
+			var allDesc []storage.SnapshotItem
+			descendants := func() []storage.SnapshotItem {
+				if allDesc == nil {
+					allDesc = collectSubtree(d.ItemID, childrenByParent)
+				}
+				return allDesc
 			}
 			// Rule 2: .sorter-keep, protected, pinned
 			isProtected := d.Flags.Protected || protectedNames[strings.ToLower(d.Name)] || hasSorterKeep(childrenByParent[d.ItemID])
 			isPinned := opts.PinnedKeys[d.StableKey]
 			if isProtected || isPinned {
-				u := buildDirUnit(d, ancestorsOf(d.ParentItemID), rs, opts, "", false, false, false, false, allDesc)
+				u := buildDirUnit(d, ancestorsOf(d.ParentItemID), rs, opts, "", false, false, false, false, descendants())
 				u.Protected = isProtected
 				u.Pinned = isPinned
 				res.Units = append(res.Units, u)
 				continue
 			}
 			// Rule 3: recursive empty dir (never today's YYYY-MM-DD)
-			if isRecursiveEmpty(d.ItemID, childrenByParent) {
+			if summary.empty {
 				if d.Name != todayStr {
 					res.EmptyDirs = append(res.EmptyDirs, d)
 					u := buildDirUnit(d, ancestorsOf(d.ParentItemID), rs, opts, "", false, false, false, true, nil)
@@ -150,16 +169,16 @@ func Analyze(snap storage.Snapshot, rs *rules.RuleSet, opts AnalyzeOptions) Anal
 			if fp := lookupFolderPolicy(d, opts.FolderPolicies); fp != "" {
 				switch fp {
 				case storage.FolderPolicyStaging:
-					u := buildDirUnit(d, ancestorsOf(d.ParentItemID), rs, opts, "staging", false, false, false, false, allDesc)
+					u := buildDirUnit(d, ancestorsOf(d.ParentItemID), rs, opts, "staging", false, false, false, false, descendants())
 					u.FolderPolicy = storage.FolderPolicyStaging
 					res.Units = append(res.Units, u)
 					continue
 				case storage.FolderPolicyKeepWhole:
-					bKind := detectAtomicBundle(d.ItemID, childrenByParent, rs)
+					bKind := detectAtomicBundleFromSummary(summary, rs)
 					if bKind == "" {
 						bKind = "keep_whole"
 					}
-					u := buildDirUnit(d, ancestorsOf(d.ParentItemID), rs, opts, bKind, false, false, false, false, allDesc)
+					u := buildDirUnit(d, ancestorsOf(d.ParentItemID), rs, opts, bKind, false, false, false, false, descendants())
 					u.FolderPolicy = storage.FolderPolicyKeepWhole
 					res.Units = append(res.Units, u)
 					continue
@@ -170,14 +189,14 @@ func Analyze(snap storage.Snapshot, rs *rules.RuleSet, opts AnalyzeOptions) Anal
 				}
 			}
 			// Rule 4: atomic bundles (BDMV / VIDEO_TS / pure gallery / photo_video_set)
-			if bKind := detectAtomicBundle(d.ItemID, childrenByParent, rs); bKind != "" {
-				res.Units = append(res.Units, buildDirUnit(d, ancestorsOf(d.ParentItemID), rs, opts, bKind, false, false, false, false, allDesc))
+			if bKind := detectAtomicBundleFromSummary(summary, rs); bKind != "" {
+				res.Units = append(res.Units, buildDirUnit(d, ancestorsOf(d.ParentItemID), rs, opts, bKind, false, false, false, false, descendants()))
 				continue
 			}
 			// Rule 5: collection check
 			isColl := opts.CollectionKeys[d.StableKey] || IsCollectionName(d.Name) || hasSeriesMajority(childrenByParent[d.ItemID], rs)
 			if isColl && rs.Defaults.CollectionPolicy != "split" {
-				res.Units = append(res.Units, buildDirUnit(d, ancestorsOf(d.ParentItemID), rs, opts, "collection", true, false, false, false, allDesc))
+				res.Units = append(res.Units, buildDirUnit(d, ancestorsOf(d.ParentItemID), rs, opts, "collection", true, false, false, false, descendants()))
 				continue
 			}
 			// Rule 6: shell dir penetration (YYYY-MM-DD date shell or single-subdir wrapper with zero loose files)
@@ -190,7 +209,7 @@ func Analyze(snap storage.Snapshot, rs *rules.RuleSet, opts AnalyzeOptions) Anal
 			if depth < rs.Defaults.MaxDepth {
 				resolveDir(d.ItemID, depth+1)
 			} else {
-				res.Units = append(res.Units, buildDirUnit(d, ancestorsOf(d.ParentItemID), rs, opts, "", isColl, false, false, false, allDesc))
+				res.Units = append(res.Units, buildDirUnit(d, ancestorsOf(d.ParentItemID), rs, opts, "", isColl, false, false, false, descendants()))
 			}
 		}
 	}
@@ -200,6 +219,82 @@ func Analyze(snap storage.Snapshot, rs *rules.RuleSet, opts AnalyzeOptions) Anal
 		return res.Units[i].RelPath < res.Units[j].RelPath
 	})
 	return res
+}
+
+// summarizeSubtrees evaluates aggregate directory facts bottom-up. This keeps
+// in-progress, empty-directory, and atomic-bundle checks linear in snapshot size.
+func summarizeSubtrees(byParent map[string][]storage.SnapshotItem, rs *rules.RuleSet) map[string]subtreeSummary {
+	summaries := make(map[string]subtreeSummary)
+	var summarize func(string) subtreeSummary
+	summarize = func(dirID string) subtreeSummary {
+		if cached, ok := summaries[dirID]; ok {
+			return cached
+		}
+		sum := subtreeSummary{empty: true}
+		for _, child := range byParent[dirID] {
+			if child.Kind == "dir" {
+				childSum := summarize(child.ItemID)
+				sum.empty = sum.empty && childSum.empty
+				sum.hasInProgress = sum.hasInProgress || childSum.hasInProgress
+				sum.hasBDMV = sum.hasBDMV || childSum.hasBDMV || strings.EqualFold(child.Name, "BDMV")
+				sum.hasVideoTS = sum.hasVideoTS || childSum.hasVideoTS || strings.EqualFold(child.Name, "VIDEO_TS")
+				sum.images += childSum.images
+				sum.videos += childSum.videos
+				sum.archives += childSum.archives
+				sum.otherFiles += childSum.otherFiles
+				continue
+			}
+			sum.empty = false
+			if IsInProgressDownload(child.Name) || child.Flags.Temp {
+				sum.hasInProgress = true
+			}
+			_, ext := rules.SafeFileExt(child.Name, false)
+			mediaType := child.MediaType
+			if mediaType == "" {
+				mediaType = rs.MediaTypeForExt(ext)
+			}
+			switch mediaType {
+			case "image":
+				sum.images++
+			case "video":
+				sum.videos++
+			case "archive":
+				sum.archives++
+			case "subtitle":
+			default:
+				sum.otherFiles++
+			}
+		}
+		summaries[dirID] = sum
+		return sum
+	}
+	for parentID, children := range byParent {
+		for _, child := range children {
+			if child.Kind == "dir" {
+				summarize(child.ItemID)
+			}
+		}
+		if parentID != "" {
+			summarize(parentID)
+		}
+	}
+	return summaries
+}
+
+func detectAtomicBundleFromSummary(sum subtreeSummary, rs *rules.RuleSet) string {
+	if sum.hasBDMV {
+		return "bdmv"
+	}
+	if sum.hasVideoTS {
+		return "video_ts"
+	}
+	if sum.images > 0 && sum.videos == 0 && sum.archives == 0 && sum.otherFiles == 0 {
+		return "gallery"
+	}
+	if sum.images >= 5 && sum.videos > 0 && !rs.Defaults.SplitPhotoSet {
+		return "photo_video_set"
+	}
+	return ""
 }
 
 func resolveLooseFiles(files []storage.SnapshotItem, ancestors []storage.DirNode, rs *rules.RuleSet, opts AnalyzeOptions, batchSeen map[string]string) ([]rules.UnitFacts, []DuplicateSummary) {
@@ -222,25 +317,17 @@ func resolveLooseFiles(files []storage.SnapshotItem, ancestors []storage.DirNode
 	// Longest-stem sidecar binding (exact, stem., stem_, stem-) (§6.3 step 7)
 	attachedSidecars := make(map[string][]string) // primary ItemID -> sidecar ItemIDs
 	boundSidecar := make(map[string]bool)
+	primaryByStem := make(map[string]string, len(primaries))
+	for _, p := range primaries {
+		pStem, _ := rules.SafeFileExt(p.Name, false)
+		pStem = strings.ToLower(pStem)
+		if pStem != "" {
+			primaryByStem[pStem] = p.ItemID
+		}
+	}
 	for _, sc := range sidecars {
 		scStem, _ := rules.SafeFileExt(sc.Name, false)
-		scStemL := strings.ToLower(scStem)
-		bestID := ""
-		bestLen := 0
-		for _, p := range primaries {
-			pStem, _ := rules.SafeFileExt(p.Name, false)
-			pStemL := strings.ToLower(pStem)
-			if len(pStemL) < bestLen || pStemL == "" {
-				continue
-			}
-			if scStemL == pStemL ||
-				strings.HasPrefix(scStemL, pStemL+".") ||
-				strings.HasPrefix(scStemL, pStemL+"_") ||
-				strings.HasPrefix(scStemL, pStemL+"-") {
-				bestID = p.ItemID
-				bestLen = len(pStemL)
-			}
-		}
+		bestID := findSidecarPrimary(strings.ToLower(scStem), primaryByStem)
 		if bestID != "" {
 			attachedSidecars[bestID] = append(attachedSidecars[bestID], sc.ItemID)
 			boundSidecar[sc.ItemID] = true
@@ -330,6 +417,23 @@ func resolveLooseFiles(files []storage.SnapshotItem, ancestors []storage.DirNode
 	return units, dups
 }
 
+// findSidecarPrimary finds the longest primary stem that exactly matches the
+// sidecar stem or precedes a conventional language/track separator.
+func findSidecarPrimary(sidecarStem string, primaryByStem map[string]string) string {
+	if id := primaryByStem[sidecarStem]; id != "" {
+		return id
+	}
+	for i := len(sidecarStem) - 1; i > 0; i-- {
+		if sidecarStem[i] != '.' && sidecarStem[i] != '_' && sidecarStem[i] != '-' {
+			continue
+		}
+		if id := primaryByStem[sidecarStem[:i]]; id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
 func buildDirUnit(d storage.SnapshotItem, ancestors []storage.DirNode, rs *rules.RuleSet, opts AnalyzeOptions, bundleKind string, isColl, isShell, locked, empty bool, desc []storage.SnapshotItem) rules.UnitFacts {
 	parentName := ""
 	if len(ancestors) > 0 {
@@ -382,15 +486,6 @@ func collectSubtree(dirID string, byParent map[string][]storage.SnapshotItem) []
 	return out
 }
 
-func containsInProgress(items []storage.SnapshotItem) bool {
-	for _, it := range items {
-		if it.Kind == "file" && (IsInProgressDownload(it.Name) || it.Flags.Temp) {
-			return true
-		}
-	}
-	return false
-}
-
 func hasSorterKeep(children []storage.SnapshotItem) bool {
 	for _, ch := range children {
 		if ch.Kind == "file" && ch.Name == ".sorter-keep" {
@@ -398,60 +493,6 @@ func hasSorterKeep(children []storage.SnapshotItem) bool {
 		}
 	}
 	return false
-}
-
-func isRecursiveEmpty(dirID string, byParent map[string][]storage.SnapshotItem) bool {
-	for _, ch := range byParent[dirID] {
-		if ch.Kind == "file" {
-			return false
-		}
-		if !isRecursiveEmpty(ch.ItemID, byParent) {
-			return false
-		}
-	}
-	return true
-}
-
-func detectAtomicBundle(dirID string, byParent map[string][]storage.SnapshotItem, rs *rules.RuleSet) string {
-	all := collectSubtree(dirID, byParent)
-	imgCount, vidCount, arcCount, subCount, otherCount := 0, 0, 0, 0, 0
-	for _, it := range all {
-		if it.Kind == "dir" {
-			up := strings.ToUpper(it.Name)
-			if up == "BDMV" {
-				return "bdmv"
-			}
-			if up == "VIDEO_TS" {
-				return "video_ts"
-			}
-			continue
-		}
-		_, ext := rules.SafeFileExt(it.Name, false)
-		mt := it.MediaType
-		if mt == "" {
-			mt = rs.MediaTypeForExt(ext)
-		}
-		switch mt {
-		case "image":
-			imgCount++
-		case "video":
-			vidCount++
-		case "archive":
-			arcCount++
-		case "subtitle":
-			subCount++
-		default:
-			otherCount++
-		}
-	}
-	if imgCount > 0 && vidCount == 0 && arcCount == 0 && otherCount == 0 {
-		return "gallery"
-	}
-	if imgCount >= 5 && vidCount > 0 && !rs.Defaults.SplitPhotoSet {
-		return "photo_video_set"
-	}
-	_ = subCount
-	return ""
 }
 
 func hasSeriesMajority(children []storage.SnapshotItem, rs *rules.RuleSet) bool {

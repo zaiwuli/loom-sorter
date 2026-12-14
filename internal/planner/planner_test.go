@@ -72,3 +72,36 @@ rules:
 		t.Fatalf("expected 0 ops for same-root noop, got %+v", sameRes.Plan.Operations)
 	}
 }
+
+func TestEmptyDirectoryCleanupSettingControlsPlannedRemoval(t *testing.T) {
+	rs, err := rules.ParseYAML(rules.DefaultRuleSetYAML())
+	if err != nil {
+		t.Fatalf("parse default rules: %v", err)
+	}
+	item := storage.SnapshotItem{
+		ItemID:     "empty-dir",
+		Name:       "empty",
+		RelPath:    "empty",
+		Kind:       "dir",
+		BackendRef: storage.BackendRef{Path: "/library/empty", ParentCID: "/library"},
+	}
+	in := BuildInput{
+		LibraryRoot: "/library",
+		Snapshot:    storage.Snapshot{ID: "snap-empty", Backend: "local", RootRef: "/library"},
+		RuleSet:     rs,
+		Analysis: analyzer.AnalysisResult{
+			Units:     []rules.UnitFacts{{UnitID: item.ItemID, Name: item.Name, RelPath: item.RelPath, Kind: "dir", EmptyDir: true}},
+			ItemsByID: map[string]storage.SnapshotItem{item.ItemID: item},
+		},
+	}
+
+	rs.Defaults.AutoCleanEmptyDirs = false
+	if got := BuildPlan(in).Plan.Stats.RmdirEmptyCount; got != 0 {
+		t.Fatalf("cleanup disabled but planned %d empty-dir removals", got)
+	}
+
+	rs.Defaults.AutoCleanEmptyDirs = true
+	if got := BuildPlan(in).Plan.Stats.RmdirEmptyCount; got != 1 {
+		t.Fatalf("cleanup enabled planned %d empty-dir removals, want 1", got)
+	}
+}

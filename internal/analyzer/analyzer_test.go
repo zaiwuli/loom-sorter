@@ -106,3 +106,41 @@ func TestAtomicBundlesSidecarsAndSeriesGuards(t *testing.T) {
 		t.Fatalf("expected s1 bound as sidecar of v1, got %+v", byID["v1"].SidecarItemIDs)
 	}
 }
+
+func TestFindSidecarPrimaryUsesLongestDelimitedStem(t *testing.T) {
+	primaries := map[string]string{
+		"film":        "short",
+		"film.2024":   "long",
+		"exact_match": "exact",
+	}
+	if got := findSidecarPrimary("film.2024.chs", primaries); got != "long" {
+		t.Fatalf("longest delimited primary = %q, want long", got)
+	}
+	if got := findSidecarPrimary("exact_match", primaries); got != "exact" {
+		t.Fatalf("exact primary = %q, want exact", got)
+	}
+	if got := findSidecarPrimary("film2024.chs", primaries); got != "" {
+		t.Fatalf("undelimited stem should not match, got %q", got)
+	}
+}
+
+func TestAnalyzeSubtreeSummaryPreservesEmptyAndInProgressGuards(t *testing.T) {
+	rs, err := rules.ParseYAML(rules.DefaultRuleSetYAML())
+	if err != nil {
+		t.Fatalf("parse default rules: %v", err)
+	}
+	snap := storage.Snapshot{
+		ID: "subtree-summary", Backend: "local", RootRef: "/media/in",
+		Items: []storage.SnapshotItem{
+			{ItemID: "empty", Name: "empty-pack", RelPath: "empty-pack", Kind: "dir", Depth: 1},
+			{ItemID: "empty-child", ParentItemID: "empty", Name: "nested", RelPath: "empty-pack/nested", Kind: "dir", Depth: 2},
+			{ItemID: "active", Name: "active-pack", RelPath: "active-pack", Kind: "dir", Depth: 1},
+			{ItemID: "active-child", ParentItemID: "active", Name: "nested", RelPath: "active-pack/nested", Kind: "dir", Depth: 2},
+			{ItemID: "partial", ParentItemID: "active-child", Name: "download.part", RelPath: "active-pack/nested/download.part", Kind: "file", Depth: 3},
+		},
+	}
+	res := Analyze(snap, rs, AnalyzeOptions{Now: time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)})
+	if len(res.Units) != 1 || res.Units[0].UnitID != "empty" || !res.Units[0].EmptyDir {
+		t.Fatalf("unexpected empty/progress subtree analysis: %+v", res.Units)
+	}
+}
