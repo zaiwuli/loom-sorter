@@ -33,6 +33,7 @@ type LocalBackend struct {
 	allowedRoots []string
 	dataDir      string
 	cacheMu      sync.RWMutex
+	maxSHA1Cache int
 	sha1Cache    map[string]sha1CacheEntry
 }
 
@@ -63,8 +64,52 @@ func NewLocalBackend(allowedRoots []string, dataDir string) *LocalBackend {
 	return &LocalBackend{
 		allowedRoots: cleaned,
 		dataDir:      absData,
+		maxSHA1Cache: maxSHA1CacheEntries,
 		sha1Cache:    make(map[string]sha1CacheEntry),
 	}
+}
+
+// SetSHA1CacheMaxEntries configures the upper bound of the in-memory SHA1 cache.
+func (l *LocalBackend) SetSHA1CacheMaxEntries(maxEntries int) {
+	if maxEntries <= 0 {
+		return
+	}
+	l.cacheMu.Lock()
+	defer l.cacheMu.Unlock()
+	l.maxSHA1Cache = maxEntries
+	for len(l.sha1Cache) > l.maxSHA1Cache {
+		for cachedPath := range l.sha1Cache {
+			delete(l.sha1Cache, cachedPath)
+			break
+		}
+	}
+}
+
+func (l *LocalBackend) effectiveSHA1CacheMaxLocked() int {
+	if l.maxSHA1Cache <= 0 {
+		return maxSHA1CacheEntries
+	}
+	return l.maxSHA1Cache
+}
+
+// LookupCachedSHA1 returns a cached SHA1 digest when the file's size and mtime
+// still match, avoiding disk reads and per-pass hash byte budget consumption.
+func (l *LocalBackend) LookupCachedSHA1(ref storage.BackendRef) (string, bool) {
+	p, err := l.ValidatePath(ref.Path)
+	if err != nil {
+		return "", false
+	}
+	info, err := os.Stat(p)
+	if err != nil || info.IsDir() {
+		return "", false
+	}
+	l.cacheMu.RLock()
+	cached, ok := l.sha1Cache[p]
+	l.cacheMu.RUnlock()
+	if ok && cached.size == info.Size() && cached.mtime == info.ModTime().UnixNano() {
+		return cached.sha1, true
+	}
+	return "", false
 }
 
 func (l *LocalBackend) Kind() string { return "local" }
@@ -381,7 +426,8 @@ func (l *LocalBackend) ComputeSHA1(ctx context.Context, ref storage.BackendRef) 
 	}
 	sum := strings.ToUpper(hex.EncodeToString(h.Sum(nil)))
 	l.cacheMu.Lock()
-	if _, exists := l.sha1Cache[p]; !exists && len(l.sha1Cache) >= maxSHA1CacheEntries {
+	limit := l.effectiveSHA1CacheMaxLocked()
+	if _, exists := l.sha1Cache[p]; !exists && len(l.sha1Cache) >= limit {
 		for cachedPath := range l.sha1Cache {
 			delete(l.sha1Cache, cachedPath)
 			break

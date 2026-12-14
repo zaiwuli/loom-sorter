@@ -38,43 +38,43 @@ type AppSettings struct {
 	P115AccessMode     string `json:"p115_access_mode"` // auto | cd2 | p115
 	// NotifyViaLoom gates forwarding Sorter notifications through Loom's
 	// configured channels. Nil means enabled (default true).
-	NotifyViaLoom *bool `json:"notify_via_loom,omitempty"`
-	TrashRetentionDays int    `json:"trash_retention_days"`
+	NotifyViaLoom      *bool `json:"notify_via_loom,omitempty"`
+	TrashRetentionDays int   `json:"trash_retention_days"`
 }
 
 // Server wires together all loom-sorter subsystems behind a single HTTP mux.
 type Server struct {
-	cfg      config.Config
-	store    *storage.Store
-	bus      *events.Bus
-	scanner  *scanner.Scanner
-	exec     *executor.Executor
-	handoff  *handoff.Consumer
-	bridge   *loombridge.Bridge
-	webFS    fs.FS
+	cfg     config.Config
+	store   *storage.Store
+	bus     *events.Bus
+	scanner *scanner.Scanner
+	exec    *executor.Executor
+	handoff *handoff.Consumer
+	bridge  *loombridge.Bridge
+	webFS   fs.FS
 
-	mu           sync.RWMutex
-	localBE      *adapter.LocalBackend
-	cd2Cli       *cd2.Client
-	cd2BE        *adapter.CD2Backend
-	p115BE       *adapter.Cloud115Backend
-	p115Source   string // loom_link | none
-	riskMu       sync.Mutex
-	riskCache    *handoff.LoomP115Status
-	riskAt       time.Time
-	riskWasOpen  bool
-	riskKey      string
-	reconcileMu  sync.Mutex
+	mu             sync.RWMutex
+	localBE        *adapter.LocalBackend
+	cd2Cli         *cd2.Client
+	cd2BE          *adapter.CD2Backend
+	p115BE         *adapter.Cloud115Backend
+	p115Source     string // loom_link | none
+	riskMu         sync.Mutex
+	riskCache      *handoff.LoomP115Status
+	riskAt         time.Time
+	riskWasOpen    bool
+	riskKey        string
+	reconcileMu    sync.Mutex
 	reconcileAgain atomic.Bool
 	reconcileForce atomic.Bool
-	reloadMu     sync.Mutex
-	linkDedupMu  sync.Mutex
-	linkCfgMu    sync.Mutex
+	reloadMu       sync.Mutex
+	linkDedupMu    sync.Mutex
+	linkCfgMu      sync.Mutex
 	// allowLoopbackLinks permits loopback loom_url values (same-host
 	// non-Docker deployments / tests). Default false.
 	allowLoopbackLinks bool
-	previewMu    sync.RWMutex
-	previewSnaps map[string]cachedPreviewSnap
+	previewMu          sync.RWMutex
+	previewSnaps       map[string]cachedPreviewSnap
 
 	stopCh chan struct{}
 }
@@ -479,6 +479,7 @@ func (s *Server) reloadBackends() {
 		addAllowed(br.LocalExtractOutput)
 	}
 	localBE := adapter.NewLocalBackend(allowed, s.store.DataDir())
+	localBE.SetSHA1CacheMaxEntries(s.cfg.EffectiveSHA1CacheMaxEntries())
 
 	// 115 operations are hosted by Loom: build the HTTP backend from the
 	// loom_link pairing config only. The former manual-Cookie and shared-DB
@@ -1234,11 +1235,12 @@ func (s *Server) handleSyncLibraryIndex(w http.ResponseWriter, r *http.Request) 
 	}
 	rs, _, _ := s.currentRuleSet()
 	_, snap, err := s.scanner.RunScan(r.Context(), be, rs, scanner.StartOptions{
-		RootRef:         body.LibraryRoot,
-		TimeBudgetSec:   60,
-		MaxDirs:         120,
-		MaxItems:        body.MaxItems,
-		ComputeLocalSHA: true,
+		RootRef:           body.LibraryRoot,
+		TimeBudgetSec:     60,
+		MaxDirs:           120,
+		MaxItems:          body.MaxItems,
+		MaxLocalHashBytes: s.cfg.EffectiveMaxHashBytesPerPass(),
+		ComputeLocalSHA:   true,
 	}, "")
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "SCAN_FAILED", err.Error())

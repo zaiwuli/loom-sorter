@@ -2,7 +2,11 @@ package scanner
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/zaiwuli/loom-sorter/internal/adapter"
@@ -11,6 +15,7 @@ import (
 
 type fakeScanBackend struct {
 	dirs       map[string][]adapter.Entry
+	listErrs   map[string]error
 	blockHash  bool
 	hashCalls  int
 	cancelHash bool
@@ -19,6 +24,9 @@ type fakeScanBackend struct {
 
 func (f *fakeScanBackend) Kind() string { return "local" }
 func (f *fakeScanBackend) ListDir(_ context.Context, ref storage.BackendRef) ([]adapter.Entry, error) {
+	if err, ok := f.listErrs[ref.Path]; ok {
+		return nil, err
+	}
 	if entries, ok := f.dirs[ref.Path]; ok {
 		return entries, nil
 	}
@@ -201,5 +209,157 @@ func TestCanceledHashPassResumesFromPersistedCursor(t *testing.T) {
 	}
 	if !snap.Complete || len(snap.Items) != 2 {
 		t.Fatalf("resumed pass lost canceled-pass items: complete=%v items=%+v job=%+v", snap.Complete, snap.Items, job)
+	}
+}
+
+func TestScanMetricsAndCachedSHA1SkipsHashBudget(t *testing.T) {
+	root := t.TempDir()
+	dataDir := t.TempDir()
+	payload := make([]byte, 1024)
+	for i := range 3 {
+		payload[0] = byte(i + 1)
+		if err := os.WriteFile(filepath.Join(root, fmt.Sprintf("clip-%d.bin", i)), payload, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store, err := storage.Open(dataDir, "test-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	be := adapter.NewLocalBackend([]string{root}, dataDir)
+	sc := &Scanner{Store: store}
+	opts := StartOptions{
+		RootRef:           root,
+		TimeBudgetSec:     30,
+		MaxDirs:           10,
+		MaxItems:          20,
+		MaxLocalHashBytes: 2048, // Fits 2 files (2 KiB) per pass
+		ComputeLocalSHA:   true,
+	}
+
+	job, snap, err := sc.RunScan(context.Background(), be, nil, opts, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !job.Truncated || job.TruncateReason != "HASH_BUDGET_REACHED" || len(snap.Items) != 2 {
+		t.Fatalf("pass 1 expected HASH_BUDGET_REACHED after 2 items, got truncated=%v reason=%q items=%d", job.Truncated, job.TruncateReason, len(snap.Items))
+	}
+	job, snap, err = sc.RunScan(context.Background(), be, nil, opts, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snap.Complete || len(snap.Items) != 3 {
+		t.Fatalf("pass 2 expected complete scan with 3 items, got complete=%v items=%d", snap.Complete, len(snap.Items))
+	}
+
+	// Second full scan hits the warm local SHA1 cache for all 3 files and should
+	// complete in a single pass without triggering HASH_BUDGET_REACHED.
+	job2, snap2, err := sc.RunScan(context.Background(), be, nil, opts, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snap2.Complete || job2.Truncated || len(snap2.Items) != 3 {
+		t.Fatalf("warm-cache scan should finish in 1 pass, got complete=%v truncated=%v items=%d", snap2.Complete, job2.Truncated, len(snap2.Items))
+	}
+	stats := sc.Stats()
+	if stats.BudgetHits["HASH_BUDGET_REACHED"] != 1 {
+		t.Fatalf("expected exactly 1 HASH_BUDGET_REACHED trigger, got %+v", stats.BudgetHits)
+	}
+	if stats.LastPass.HashCacheHits != 3 || stats.LastPass.HashedFiles != 0 {
+		t.Fatalf("expected 3 cache hits and 0 disk hashes on warm pass, got %+v", stats.LastPass)
+	}
+}
+
+func TestScanTransientListDirFailurePreservesCursorForResume(t *testing.T) {
+	store, err := storage.Open(t.TempDir(), "test-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	sc := &Scanner{Store: store}
+
+	be := &fakeScanBackend{
+		dirs: map[string][]adapter.Entry{
+			"r": {
+				fileEntry("r", "top.mkv"),
+				{StableKey: "local:r/sub", BackendRef: storage.BackendRef{Path: "sub"}, Name: "sub", Kind: "dir"},
+			},
+			"sub": {
+				fileEntry("sub", "nested.mkv"),
+			},
+		},
+		listErrs: map[string]error{
+			"sub": fmt.Errorf("open sub: %w", fs.ErrPermission),
+		},
+	}
+
+	job, _, err := sc.RunScan(context.Background(), be, nil, StartOptions{
+		RootRef: "r", TimeBudgetSec: 30, MaxDirs: 10, MaxItems: 10,
+	}, "")
+	if !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("expected permission error, got %v", err)
+	}
+	if job.Status != "failed" || len(job.Cursor.Queue) != 1 || job.Cursor.Queue[0].Ref != "r" {
+		t.Fatalf("failed pass did not restore pass-start cursor: status=%q queue=%+v", job.Status, job.Cursor.Queue)
+	}
+
+	delete(be.listErrs, "sub")
+	job, snap, err := sc.RunScan(context.Background(), be, nil, StartOptions{
+		RootRef: "r", TimeBudgetSec: 30, MaxDirs: 10, MaxItems: 10,
+	}, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snap.Complete || len(snap.Items) != 3 {
+		t.Fatalf("resumed scan after transient dir error lost items: complete=%v items=%d", snap.Complete, len(snap.Items))
+	}
+}
+
+func BenchmarkScannerLargeDir(b *testing.B) {
+	entries := make([]adapter.Entry, 1000)
+	for i := range entries {
+		entries[i] = fileEntry("r", fmt.Sprintf("video-%04d.mkv", i))
+	}
+	be := &fakeScanBackend{dirs: map[string][]adapter.Entry{"r": entries}}
+	sc := &Scanner{}
+	opts := StartOptions{RootRef: "r", TimeBudgetSec: 30, MaxDirs: 100, MaxItems: 2000}
+	b.ResetTimer()
+	for range b.N {
+		if _, _, err := sc.ScanInMemory(context.Background(), be, nil, opts); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkScannerDeepDirs(b *testing.B) {
+	dirs := make(map[string][]adapter.Entry)
+	cur := "r"
+	for depth := range 8 {
+		next := fmt.Sprintf("d-%d", depth)
+		entries := make([]adapter.Entry, 0, 21)
+		for i := range 20 {
+			entries = append(entries, fileEntry(cur, fmt.Sprintf("f-%d-%d.mp4", depth, i)))
+		}
+		if depth < 7 {
+			entries = append(entries, adapter.Entry{
+				StableKey:  "local:" + next,
+				BackendRef: storage.BackendRef{Path: next},
+				Name:       next,
+				Kind:       "dir",
+			})
+		}
+		dirs[cur] = entries
+		cur = next
+	}
+	be := &fakeScanBackend{dirs: dirs}
+	sc := &Scanner{}
+	opts := StartOptions{RootRef: "r", TimeBudgetSec: 30, MaxDirs: 100, MaxItems: 2000}
+	b.ResetTimer()
+	for range b.N {
+		if _, _, err := sc.ScanInMemory(context.Background(), be, nil, opts); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

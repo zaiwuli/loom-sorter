@@ -117,13 +117,14 @@ func (s *Server) handleStartOrResumeScan(w http.ResponseWriter, r *http.Request)
 	lockedRefs := s.activeLockedRefs(r.Context(), body.Backend)
 
 	job, snap, err := s.scanner.RunScan(r.Context(), be, rs, scanner.StartOptions{
-		SourceID:        body.SourceID,
-		RootRef:         body.RootRef,
-		TimeBudgetSec:   body.TimeBudgetSec,
-		MaxDirs:         body.MaxDirs,
-		MaxItems:        body.MaxItems,
-		ComputeLocalSHA: body.ComputeLocalSHA,
-		LockedDirRefs:   lockedRefs,
+		SourceID:          body.SourceID,
+		RootRef:           body.RootRef,
+		TimeBudgetSec:     body.TimeBudgetSec,
+		MaxDirs:           body.MaxDirs,
+		MaxItems:          body.MaxItems,
+		MaxLocalHashBytes: s.cfg.EffectiveMaxHashBytesPerPass(),
+		ComputeLocalSHA:   body.ComputeLocalSHA,
+		LockedDirRefs:     lockedRefs,
 	}, body.ResumeJobID)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "SCAN_ERROR", err.Error())
@@ -379,12 +380,13 @@ func (s *Server) processHandoffManifest(ctx context.Context, m handoff.Manifest,
 
 	rs, _, _ := s.currentRuleSet()
 	opts := scanner.StartOptions{
-		RootRef:         rootRef,
-		TimeBudgetSec:   45,
-		MaxDirs:         80,
-		MaxItems:        1500,
-		ComputeLocalSHA: m.Backend == "local",
-		LockedDirRefs:   s.activeLockedRefs(ctx, m.Backend),
+		RootRef:           rootRef,
+		TimeBudgetSec:     45,
+		MaxDirs:           80,
+		MaxItems:          1500,
+		MaxLocalHashBytes: s.cfg.EffectiveMaxHashBytesPerPass(),
+		ComputeLocalSHA:   m.Backend == "local",
+		LockedDirRefs:     s.activeLockedRefs(ctx, m.Backend),
 	}
 	// Resume past truncation (dirs/items/time) instead of planning on a partial
 	// snapshot. The scan job ID is persisted on the consumed record, so a

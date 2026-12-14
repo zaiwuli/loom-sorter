@@ -5,24 +5,60 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
+)
+
+const (
+	DefaultPreflightTimeoutMs  = 5000
+	DefaultMaxHashBytesPerPass = int64(1 << 30)
+	DefaultSHA1CacheMaxEntries = 8192
 )
 
 // Config holds runtime configuration for loom-sorter.
 type Config struct {
-	ListenAddr         string
-	DataDir            string // Shared /data root (also where Loom's loom.db & secret.key live)
-	SorterDataDir      string // Isolated Sorter state dir (default: <DataDir>/sorter)
-	LoomDataDir        string // Loom /data dir for read-only bridge (default: <DataDir> or <DataDir>/loom)
-	MediaRoot          string
-	WorkDir            string
-	HandoffDir         string
-	LoomURL            string
-	LoomToken          string
-	SecretKey          string
-	P115HourlyLimit    int
-	P115DailyLimit     int
-	TrashRetentionDays int
-	Version            string
+	ListenAddr          string
+	DataDir             string // Shared /data root (also where Loom's loom.db & secret.key live)
+	SorterDataDir       string // Isolated Sorter state dir (default: <DataDir>/sorter)
+	LoomDataDir         string // Loom /data dir for read-only bridge (default: <DataDir> or <DataDir>/loom)
+	MediaRoot           string
+	WorkDir             string
+	HandoffDir          string
+	LoomURL             string
+	LoomToken           string
+	SecretKey           string
+	P115HourlyLimit     int
+	P115DailyLimit      int
+	TrashRetentionDays  int
+	PreflightTimeoutMs  int
+	MaxHashBytesPerPass int64
+	SHA1CacheMaxEntries int
+	Version             string
+}
+
+// EffectivePreflightTimeout returns the configured target preflight timeout,
+// falling back to DefaultPreflightTimeoutMs when unset.
+func (c Config) EffectivePreflightTimeout() time.Duration {
+	ms := c.PreflightTimeoutMs
+	if ms <= 0 {
+		ms = DefaultPreflightTimeoutMs
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+// EffectiveMaxHashBytesPerPass returns the per-pass local SHA1 hashing byte budget.
+func (c Config) EffectiveMaxHashBytesPerPass() int64 {
+	if c.MaxHashBytesPerPass <= 0 {
+		return DefaultMaxHashBytesPerPass
+	}
+	return c.MaxHashBytesPerPass
+}
+
+// EffectiveSHA1CacheMaxEntries returns the bounded local SHA1 cache size.
+func (c Config) EffectiveSHA1CacheMaxEntries() int {
+	if c.SHA1CacheMaxEntries <= 0 {
+		return DefaultSHA1CacheMaxEntries
+	}
+	return c.SHA1CacheMaxEntries
 }
 
 // EffectiveSorterDataDir returns the isolated directory where Sorter stores sorter.db, secret.key, journal, and backups.
@@ -94,22 +130,43 @@ func Load() Config {
 	if retention > 90 {
 		retention = 90
 	}
+	preflightTimeoutMs := envInt("SORTER_PREFLIGHT_TIMEOUT_MS", DefaultPreflightTimeoutMs)
+	if preflightTimeoutMs < 100 {
+		preflightTimeoutMs = 100
+	}
+	if preflightTimeoutMs > 60000 {
+		preflightTimeoutMs = 60000
+	}
+	maxHashBytes := envInt64("SORTER_MAX_HASH_BYTES_PER_PASS", DefaultMaxHashBytesPerPass)
+	if maxHashBytes <= 0 {
+		maxHashBytes = DefaultMaxHashBytesPerPass
+	}
+	sha1CacheMax := envInt("SORTER_SHA1_CACHE_MAX_ENTRIES", DefaultSHA1CacheMaxEntries)
+	if sha1CacheMax < 64 {
+		sha1CacheMax = 64
+	}
+	if sha1CacheMax > 131072 {
+		sha1CacheMax = 131072
+	}
 
 	return Config{
-		ListenAddr:         envOr("SORTER_LISTEN", ":5657"),
-		DataDir:            baseDataDir,
-		SorterDataDir:      sorterDataDir,
-		LoomDataDir:        loomDataDir,
-		MediaRoot:          filepath.Clean(mediaRoot),
-		WorkDir:            filepath.Clean(workDir),
-		HandoffDir:         handoffDir,
-		LoomURL:            strings.TrimRight(strings.TrimSpace(os.Getenv("SORTER_LOOM_URL")), "/"),
-		LoomToken:          strings.TrimSpace(os.Getenv("SORTER_LOOM_TOKEN")),
-		SecretKey:          strings.TrimSpace(os.Getenv("SORTER_SECRET_KEY")),
-		P115HourlyLimit:    hourly,
-		P115DailyLimit:     daily,
-		TrashRetentionDays: retention,
-		Version:            envOr("SORTER_VERSION", "1.1.0"),
+		ListenAddr:          envOr("SORTER_LISTEN", ":5657"),
+		DataDir:             baseDataDir,
+		SorterDataDir:       sorterDataDir,
+		LoomDataDir:         loomDataDir,
+		MediaRoot:           filepath.Clean(mediaRoot),
+		WorkDir:             filepath.Clean(workDir),
+		HandoffDir:          handoffDir,
+		LoomURL:             strings.TrimRight(strings.TrimSpace(os.Getenv("SORTER_LOOM_URL")), "/"),
+		LoomToken:           strings.TrimSpace(os.Getenv("SORTER_LOOM_TOKEN")),
+		SecretKey:           strings.TrimSpace(os.Getenv("SORTER_SECRET_KEY")),
+		P115HourlyLimit:     hourly,
+		P115DailyLimit:      daily,
+		TrashRetentionDays:  retention,
+		PreflightTimeoutMs:  preflightTimeoutMs,
+		MaxHashBytesPerPass: maxHashBytes,
+		SHA1CacheMaxEntries: sha1CacheMax,
+		Version:             envOr("SORTER_VERSION", "1.1.0"),
 	}
 }
 
@@ -192,6 +249,18 @@ func envInt(key string, fallback int) int {
 		return fallback
 	}
 	n, err := strconv.Atoi(v)
+	if err != nil {
+		return fallback
+	}
+	return n
+}
+
+func envInt64(key string, fallback int64) int64 {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
 	if err != nil {
 		return fallback
 	}

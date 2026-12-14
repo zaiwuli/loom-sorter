@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/zaiwuli/loom-sorter/internal/adapter"
@@ -19,21 +20,84 @@ import (
 
 const maxLocalHashBytesPerPass int64 = 1 << 30
 
+// PassMetrics summarizes timing, hashing volume, cache hits, and truncation for
+// a single scan pass.
+type PassMetrics struct {
+	Elapsed        time.Duration `json:"-"`
+	ElapsedMs      int64         `json:"elapsed_ms"`
+	HashElapsed    time.Duration `json:"-"`
+	HashElapsedMs  int64         `json:"hash_elapsed_ms"`
+	HashedFiles    int           `json:"hashed_files"`
+	HashedBytes    int64         `json:"hashed_bytes"`
+	HashCacheHits  int           `json:"hash_cache_hits"`
+	TruncateReason string        `json:"truncate_reason,omitempty"`
+}
+
+// ScannerStats aggregates scan pass metrics and budget trigger counts.
+type ScannerStats struct {
+	Passes             int            `json:"passes"`
+	TotalHashElapsedMs int64          `json:"total_hash_elapsed_ms"`
+	TotalHashedFiles   int            `json:"total_hashed_files"`
+	TotalHashedBytes   int64          `json:"total_hashed_bytes"`
+	TotalHashCacheHits int            `json:"total_hash_cache_hits"`
+	BudgetHits         map[string]int `json:"budget_hits,omitempty"`
+	LastPass           PassMetrics    `json:"last_pass"`
+}
+
+type sha1CacheLookup interface {
+	LookupCachedSHA1(ref storage.BackendRef) (string, bool)
+}
+
 // Scanner performs resumable, budget-controlled read-only directory traversal producing immutable Snapshots.
 type Scanner struct {
 	Store *storage.Store
 	Bus   *events.Bus
+
+	metricsMu sync.RWMutex
+	stats     ScannerStats
+}
+
+// Stats returns a snapshot of cumulative scan/hash metrics and budget triggers.
+func (sc *Scanner) Stats() ScannerStats {
+	sc.metricsMu.RLock()
+	defer sc.metricsMu.RUnlock()
+	out := sc.stats
+	if len(sc.stats.BudgetHits) > 0 {
+		out.BudgetHits = make(map[string]int, len(sc.stats.BudgetHits))
+		for k, v := range sc.stats.BudgetHits {
+			out.BudgetHits[k] = v
+		}
+	}
+	return out
+}
+
+func (sc *Scanner) recordPassMetrics(m PassMetrics) {
+	sc.metricsMu.Lock()
+	sc.stats.Passes++
+	sc.stats.TotalHashElapsedMs += m.HashElapsedMs
+	sc.stats.TotalHashedFiles += m.HashedFiles
+	sc.stats.TotalHashedBytes += m.HashedBytes
+	sc.stats.TotalHashCacheHits += m.HashCacheHits
+	if m.TruncateReason != "" {
+		if sc.stats.BudgetHits == nil {
+			sc.stats.BudgetHits = make(map[string]int)
+		}
+		sc.stats.BudgetHits[m.TruncateReason]++
+	}
+	sc.stats.LastPass = m
+	sc.metricsMu.Unlock()
 }
 
 // StartOptions configures a new ScanJob.
 type StartOptions struct {
-	SourceID        string
-	RootRef         string
-	TimeBudgetSec   int
-	MaxDirs         int
-	MaxItems        int
-	ComputeLocalSHA bool
-	LockedDirRefs   map[string]bool
+	SourceID          string
+	RootRef           string
+	TimeBudgetSec     int
+	MaxDirs           int
+	MaxItems          int
+	MaxLocalHashBytes int64
+	ComputeLocalSHA   bool
+	LockedDirRefs     map[string]bool
 }
 
 // RunScan starts a new ScanJob (or resumes an existing truncated job if resumeJobID != "") and returns both ScanJob and Snapshot.
@@ -123,9 +187,18 @@ func (sc *Scanner) runScan(ctx context.Context, be adapter.Backend, rs *rules.Ru
 		sc.publish("scan.started", job)
 	}
 
+	passStarted := time.Now()
 	initialCursor := cloneScanCursor(job.Cursor)
-	deadline := time.Now().Add(time.Duration(job.TimeBudgetSec) * time.Second)
+	deadline := passStarted.Add(time.Duration(job.TimeBudgetSec) * time.Second)
+	hashBudget := opts.MaxLocalHashBytes
+	if hashBudget <= 0 {
+		hashBudget = maxLocalHashBytesPerPass
+	}
 	hashedBytes := int64(0)
+	hashedFiles := 0
+	hashCacheHits := 0
+	var hashElapsed time.Duration
+	cacheLookup, _ := be.(sha1CacheLookup)
 	items := existingItems
 	dirNodes := existingDirs
 	snapID := id.NewULID()
@@ -246,8 +319,15 @@ func (sc *Scanner) runScan(ctx context.Context, be adapter.Backend, rs *rules.Ru
 				mt = rs.MediaTypeForExt(ext)
 			}
 			sha := strings.ToUpper(e.SHA1)
-			shouldHash := sha == "" && e.Kind == "file" && be.Kind() == "local" && opts.ComputeLocalSHA && e.Size > 0 && e.Size <= 256*1024*1024
-			if shouldHash && e.Size > maxLocalHashBytesPerPass-hashedBytes {
+			shouldHash := sha == "" && e.Kind == "file" && be.Kind() == "local" && opts.ComputeLocalSHA && e.Size > 0 && e.Size <= 256*1024*1024 && e.Size <= hashBudget
+			if shouldHash && cacheLookup != nil {
+				if cachedSHA, hit := cacheLookup.LookupCachedSHA1(e.BackendRef); hit {
+					sha = cachedSHA
+					hashCacheHits++
+					shouldHash = false
+				}
+			}
+			if shouldHash && e.Size > hashBudget-hashedBytes {
 				job.Truncated = true
 				job.TruncateReason = "HASH_BUDGET_REACHED"
 				cur.Offset = idx
@@ -257,9 +337,12 @@ func (sc *Scanner) runScan(ctx context.Context, be adapter.Backend, rs *rules.Ru
 			}
 			if shouldHash {
 				hashedBytes += e.Size
+				hashedFiles++
+				hashStarted := time.Now()
 				hashCtx, cancelHash := context.WithDeadline(ctx, deadline)
 				sum, hashErr := be.ComputeSHA1(hashCtx, e.BackendRef)
 				cancelHash()
+				hashElapsed += time.Since(hashStarted)
 				if hashErr == nil {
 					sha = sum
 				}
@@ -365,6 +448,19 @@ func (sc *Scanner) runScan(ctx context.Context, be adapter.Backend, rs *rules.Ru
 	}
 	job.SnapshotID = snap.ID
 	job.UpdatedAt = id.NowUTC()
+	passElapsed := time.Since(passStarted)
+	passMetrics := PassMetrics{
+		Elapsed:        passElapsed,
+		ElapsedMs:      passElapsed.Milliseconds(),
+		HashElapsed:    hashElapsed,
+		HashElapsedMs:  hashElapsed.Milliseconds(),
+		HashedFiles:    hashedFiles,
+		HashedBytes:    hashedBytes,
+		HashCacheHits:  hashCacheHits,
+		TruncateReason: job.TruncateReason,
+	}
+	sc.recordPassMetrics(passMetrics)
+
 	if persist && sc.Store != nil {
 		if err := sc.Store.SaveSnapshot(snap); err != nil {
 			return job, snap, err
@@ -372,7 +468,19 @@ func (sc *Scanner) runScan(ctx context.Context, be adapter.Backend, rs *rules.Ru
 		if err := sc.Store.SaveScanJob(job); err != nil {
 			return job, snap, err
 		}
-		sc.publish("scan.finished", map[string]any{"job": job, "snapshot_id": snap.ID, "item_count": snap.ItemCount})
+		if job.Truncated || passMetrics.HashElapsed >= 500*time.Millisecond {
+			sc.Store.AppendLog("info", "scanner", fmt.Sprintf(
+				"扫描轮次结束（job=%s，状态=%s，原因=%s，耗时=%dms，哈希耗时=%dms，哈希文件=%d，哈希字节=%d，缓存命中=%d）",
+				job.ID, job.Status, job.TruncateReason, passMetrics.ElapsedMs, passMetrics.HashElapsedMs,
+				passMetrics.HashedFiles, passMetrics.HashedBytes, passMetrics.HashCacheHits,
+			))
+		}
+		sc.publish("scan.finished", map[string]any{
+			"job":         job,
+			"snapshot_id": snap.ID,
+			"item_count":  snap.ItemCount,
+			"metrics":     passMetrics,
+		})
 	}
 	return job, snap, nil
 }
