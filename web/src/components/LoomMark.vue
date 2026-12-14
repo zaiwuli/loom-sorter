@@ -6,7 +6,7 @@ defineProps({
 
 <template>
   <img
-    src="/yunjin-icon.svg?v=6"
+    src="/yunjin-icon.svg?v=7"
     alt="云锦"
     :width="size"
     :height="size"
